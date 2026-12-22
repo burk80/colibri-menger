@@ -33,6 +33,8 @@ Genomgående krav i varje steg:
 - **Gjort:** Steg A (bitplane-nivå i OLMoE), A2 (Q30P-läsare), preload-
   planerare som ren logik, B1.1 (explicit meta/config) och B1.2
   (expert-källa mot A2-läsaren) — alla med syntetiska tester gröna.
+  Testarens gula grindpunkter 1–5 på B1.1/B1.2 fixade och bevisade
+  2026-12-22 (se B1.1/B1.2 nedan); ingen push, ingen onlinekörning.
   Varför: bevisa format, prefix-IO och motorinkoppling i små delar
   innan riktiga Qwen30-filer används, så fel isoleras per del.
 - **Pågår/väntar:** B1.3 cache-identitet och B1.4 kontextgräns kan
@@ -83,40 +85,76 @@ Genomgående krav i varje steg:
 Mål: qwen36-motorn kör Qwen30-bitplanes på fast nivå (env) med
 referenslogits mot q8. Uppskattning 250–400 rader, 0,5–1,5 dagar.
 
-- [~] B1.1 Meta/config explicit för Qwen3-30B-A3B (syntetiskt bevis
-  2026-12-22). `c/tools/make_qwen30_meta.py` genererar
-  `qwen36_meta.json` ur config.json+manifest med VARJE fält explicit
-  (expert_gs=128, 48 lager alla full_attention, 128 experter, topk 8,
-  inter 768, shared_inter 0, attn_output_gate=false,
+- [x] B1.1 Meta/config explicit för Qwen3-30B-A3B (syntetiskt bevis
+  2026-12-22, grindfixar samma dag). `c/tools/make_qwen30_meta.py`
+  genererar `qwen36_meta.json` ur config.json+manifest med VARJE fält
+  explicit (expert_gs=128, 48 lager alla full_attention, 128 experter,
+  topk 8, inter 768, shared_inter 0, attn_output_gate=false,
   zero_centered_norms=false, partial_rotary=1.0, norm_topk=true,
   dn_*=0, marker menger_q30p) — metadata, ingen viktkonvertering.
-  Saknat/fel fält, fel model_type/group/levels eller ofullständig
-  manifest (utan --allow-partial) = högt fel, inget skrivs. Motorn
-  vaktar själv: katalog med manifest.json+nonexpert.safetensors utan
-  explicit meta vägras i load_meta (närvaro OCH värde per fält, så
-  sammanfallande defaults som norm_topk=1 inte smiter), aldrig tyst
-  DeltaNet-default. Attention-dims härleds ur config men korskontrolleras
-  (hidden/eps/theta mot config, o_in/rope mot head-geometri).
-  Bevis: `c/tests/test_menger_q30_meta.py` 7/7 +
-  `c/tests/test_menger_q30_engine.py` (saknad/inexplicit meta vägras).
-  Kvar till B1.5: fält mot riktig config/tensorformer på SHA-gröna filer.
-- [~] B1.2 Expert-källa i `load_expert_merged` (syntetiskt bevis
-  2026-12-22). Adapter `c/menger_q30_slot.h`: detektering kräver
-  manifest.json OCH nonexpert.safetensors (container med bara manifest
-  orörd), fast nivå COLI_MENGER_BITS={0,2,4,6,8} default 8, ogiltig
-  nivå = startfel. Paket öppnas per miss (open/pread/close, trådlokal
-  scratch; fd-cache medvetet ej — delad fd kräver refcount mot
+  Generatorn typ-/intervallkontrollerar per fält (heltal, eps/theta>0
+  ändliga, hidden>0 och %128, q/kv>0, vocab>0; bool är inte heltal)
+  och varnar högt `STALE` om en gammal meta finns kvar vid vägran
+  (lämnas orörd, aldrig tyst uppdaterad). Motorn vaktar själv:
+  detektering + COLI_MENGER exakt "0"/"1" (annars startfel) sker i
+  load_cfg FÖRE numeriska cast, config-numerik intervallkontrolleras
+  där; i load_meta kör pre-guard (`menger_meta_pre_guard`,
+  c/qwen36.c:2958) på rå JSON före G-makrots cast: allowlist av
+  meta-nycklar (scoring_func/lfm3/attn_sinks/sliding_window/
+  dense_inter/vision/no_rope_layers/mlp_only_layers/okänt fält
+  vägras vid namn, även scoring_func=softmax; dubbletter vägras),
+  heltal+intervall per numeriskt fält utan trunkering (expert_gs
+  128.9 vägras), eps/theta/partial ändliga >0, q_heads*head_dim i
+  int64 mot o_in (100000×100000 och 1000×1000 vägras rent, ingen
+  UBSan). Därefter närvaro OCH värde per fält (sammanfallande
+  defaults som norm_topk=1 smiter inte), aldrig tyst DeltaNet-default;
+  attention-dims korskontrolleras (hidden/eps/theta mot config,
+  o_in/rope mot head-geometri, int64 även i guard).
+  Bevis: `c/tests/test_menger_q30_meta.py` 9/9 (inkl. typ/intervall
+  15 fall + stale-varning) + `c/tests/test_menger_q30_engine.py`
+  12/12 (saknad/inexplicit meta, 10 dialektfält, 12 numerikfall,
+  config-numerik, COLI_MENGER 2/yes/""/01/-1 vägras, =1 kör).
+  Riktiga filer/config/tensorformer prövas i B1.5, inte här.
+- [x] B1.2 Expert-källa i `load_expert_merged` (syntetiskt bevis
+  2026-12-22, grindfixar samma dag). Adapter `c/menger_q30_slot.h`:
+  detektering kräver manifest.json OCH nonexpert.safetensors
+  (container med bara manifest orörd), fast nivå
+  COLI_MENGER_BITS={0,2,4,6,8} default 8, ogiltig nivå = startfel.
+  Paket öppnas per miss (open/pread/close, trådlokal scratch;
+  fd-cache medvetet ej — delad fd kräver refcount mot
   eviction/fd-återanvändning, page-cache gör jobbet), dims/group
-  kontrolleras mot slotgeometri före viktläsning, q0 nollställer slot
-  utan IO. Guards i Menger-läge: xf av explicit, CUDA-experttier av
-  (qt_init -1 = trunk only, tier_offer_slot no-op), Vulkan av helt,
-  QWEN36_QPACK-konflikt vägras, COLI_MENGER=0 tvingar av.
+  kontrolleras mot slotgeometri före viktläsning; adaptern själv
+  vägrar group>65535 (65664 trunkerar till 128 i uint16-jämförelsen)
+  och group ej power-of-2, även q0. q0 nollställer slot utan IO.
+  Guards i Menger-läge: xf av explicit, CUDA-experttier av (qt_init
+  -1 = trunk only, tier_offer_slot no-op), Vulkan av helt,
+  QWEN36_QPACK-konflikt vägras, COLI_MENGER=0 tvingar av. Hybrid:
+  main-proben (c/qwen36.c:13346) tvingar expert_mixed=0 och vägrar
+  om merged_weight-tensor finns i nonexpert (mixed-storlek i
+  fixturen), så Q30P-down-skalor aldrig läses i mixed-layout.
+  `g_expert_gs` sätts i model_init_range (c/qwen36.c:5171), inte
+  bara main: Segment-open på Menger-katalog ger gs=128 och kör lager
+  0 ändligt; Edge-open vägrar Menger-katalog med error-return (ingen
+  Q30P-källa inkopplad där), och fel COLI_MENGER/COLI_MENGER_BITS
+  vägras rent i båda öppningarna utan exit(1) mot hosten
+  (`menger_adapter_refusal`, c/qwen36.c:3049). menger_dir frigörs i
+  segment/edge-destroy (LSan-läcka fixad).
   Bevis: `c/tests/test_menger_q30_slot.c` slot == A2-uppackning
-  q2/q4/q6/q8, byte == 40+prefixteori (82984/156712/230440/304168 på
-  syntetisk geometri), fel geometri/group/lager/trunkering vägras,
-  ASan/UBSan grönt; engine-test q2/q4/q8 forward + av-switch.
-  Kvar till B1.5: riktiga paket/nonexpert på SHA-gröna filer;
-  edge-adaptern ej inkopplad (vägrar högt, menger_dir saknas där).
+  q2/q4/q6/q8, byte == 40+prefixteori (82984/156712/230440/304168),
+  fel geometri/group/lager/trunkering + group 65664/96 vägras;
+  engine-test q2/q4/q8 forward, av-switch, hybrid-vägran, segment/
+  edge via `c/tests/test_menger_q30_segment.c` (QWEN36_SEGMENT_BIN);
+  container tiny-logits bit-identiska mot pre-fix-golden sha256
+  c9220f66… (DUMP, 2 rader à 256, OMP=1) i samma engine-test.
+  Alla Menger-tester körda -Wall -Wextra -Werror (engine/segment med
+  projektets -Wno-unused-*) och ASan/UBSan
+  (-fno-sanitize-recover=all): bitplane/preload/q30p/slot gröna även
+  med leak-detektor; engine/segment gröna med detect_leaks=0 — med
+  detektor kvarstår pre-existing LSan-läckor i json-träd/modell som
+  motorn aldrig frigör vid exit (ingen menger-allokering kvar).
+  Engine/meta-tester städar tempkataloger (addCleanup rmtree);
+  q30p/slot-tester respekterar TMPDIR och faller rent i stället för
+  segfault på full /tmp. Riktiga paket/nonexpert prövas i B1.5.
 - [ ] B1.3 Cache-identitet: manifest repo+revision+formatversion i
   slot-nyckel; hash på nonexpert.safetensors/config/tokenizer
   (manifestet hashar bara experter); safetensors-header-validering.
