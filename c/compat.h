@@ -1078,14 +1078,24 @@ static inline double compat_rss_gb(void){
 }
 
 /* Overflow-checked float buffer allocator shared by the engines (PR #25):
- * rejects negative counts and byte-count wrap on hostile model headers. */
+ * rejects negative counts and byte-count wrap on hostile model headers.
+ * The _try form is fallible (NULL on out-of-range/OOM, nothing printed):
+ * budgeted paths (Menger KV/scratch) must refuse cleanly and keep the
+ * old state, not die inside the allocator. coli_falloc keeps the
+ * historical exit for every other caller. */
+static inline float *coli_falloc_try(int64_t n){
+    if(n < 0 || (uint64_t)n > SIZE_MAX / sizeof(float)) return NULL;
+    if(!n) return NULL;
+    return (float *)malloc((size_t)n * sizeof(float));
+}
 static inline float *coli_falloc(int64_t n){
     if(n < 0 || (uint64_t)n > SIZE_MAX / sizeof(float)){
         fprintf(stderr, "falloc: n=%lld is out of range\n", (long long)n);
         exit(1);
     }
-    float *p = (float *)malloc((size_t)n * sizeof(float));
-    if(!p && n){
+    float *p = n ? coli_falloc_try(n)
+                 : (float *)malloc(sizeof(float));   /* as before: never NULL for 0 */
+    if(!p){
         fprintf(stderr, "OOM allocating %lld floats\n", (long long)n);
         exit(1);
     }

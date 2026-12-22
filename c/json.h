@@ -30,18 +30,43 @@ typedef struct {
     int         depth;     /* annidamento corrente: bound contro lo stack-overflow
                             * da JSON malevolo tipo [[[[...]]]] (discesa ricorsiva) */
     int         error;     /* used by json_parse_checked; legacy parsing stays permissive */
+    /* Bounded parsing (json_parse_checked_budget): a small JSON file can
+     * amplify ~35x into jval nodes (one 56-byte node + array slots per
+     * 2 input bytes of "0,"), so a byte cap alone does not bound RSS.
+     * nodes_left/str_left count down from the caller's budget (-1 =
+     * unlimited, the legacy/checked behaviour); max_depth replaces
+     * J_MAX_DEPTH when > 0. no_exit: allocation failure or an exhausted
+     * budget sets error and returns NULL instead of exit(1), so a host
+     * embedding the parser (Segment adapter) survives a crafted file.
+     * Legacy json_parse keeps its historical OOM exit exactly. */
+    long        nodes_left;
+    long        str_left;
+    int         max_depth;
+    int         no_exit;
 } jparser;
 
 /* tetto di annidamento: gli header safetensors / config sono piatti (profondita'
  * ~3). 1024 e' larghissimo per input legittimi e ben sotto il limite di stack. */
 #define J_MAX_DEPTH 1024
 
+/* OOM in the parser: legacy callers exit(1) with `what` (tested
+ * behaviour, test_798_guards); no_exit callers get error+NULL. */
+static void *j_oom(jparser *p, const char *what) {
+    p->error = 1;
+    if (!p->no_exit) { fprintf(stderr, "%s\n", what); exit(1); }
+    return NULL;
+}
+
 static char *j_dup(jparser *p, const char *b, int n) {
     /* ogni stringa ha la sua allocazione: un'arena con realloc sposterebbe il
      * buffer invalidando i puntatori gia' emessi (use-after-free). */
-    (void)p;
-    char *d = (char *)malloc(n + 1);
-    memcpy(d, b, n); d[n] = 0;
+    if (p->str_left >= 0) {
+        if ((long)n > p->str_left) { p->error = 1; return NULL; }
+        p->str_left -= (long)n;
+    }
+    char *d = (char *)malloc((size_t)n + 1);
+    if (!d) return (char *)j_oom(p, "OOM parsing JSON string");
+    memcpy(d, b, (size_t)n); d[n] = 0;
     return d;
 }
 
@@ -53,8 +78,11 @@ static void j_ws(jparser *p) {
     }
 }
 
-static jval *j_new(jtype t) {
+static jval *j_new(jparser *p, jtype t) {
+    if (p->nodes_left == 0) { p->error = 1; return NULL; }
+    if (p->nodes_left > 0) p->nodes_left--;
     jval *v = (jval *)calloc(1, sizeof(jval));
+    if (!v) return (jval *)j_oom(p, "OOM parsing JSON value");
     v->t = t; return v;
 }
 
@@ -70,9 +98,14 @@ static char *j_parse_str_raw(jparser *p, int is_key) {
     /* buffer su heap che CRESCE: niente troncamento silenzioso a 64KB (le stringhe
      * lunghe di tokenizer.json/config venivano tagliate) e niente 64KB di stack. */
     size_t cap = 64, n = 0; char *tmp = (char *)malloc(cap);
-    if (!tmp) { fprintf(stderr, "OOM parsing JSON string\n"); exit(1); }
-    #define J_PUT(ch) do{ if (n + 1 >= cap) { cap *= 2; tmp = (char *)realloc(tmp, cap); \
-        if (!tmp) { fprintf(stderr, "OOM parsing JSON string\n"); exit(1); } } tmp[n++] = (char)(ch); }while(0)
+    if (!tmp) return (char *)j_oom(p, "OOM parsing JSON string");
+    /* J_PUT also enforces the string budget while decoding, so one huge
+     * string cannot grow tmp past the budget before j_dup accounts it. */
+    #define J_PUT(ch) do{ if (p->str_left >= 0 && (long)n >= p->str_left) { \
+            p->error = 1; free(tmp); return NULL; } \
+        if (n + 1 >= cap) { char *nt; cap *= 2; nt = (char *)realloc(tmp, cap); \
+        if (!nt) { free(tmp); return (char *)j_oom(p, "OOM parsing JSON string"); } \
+        tmp = nt; } tmp[n++] = (char)(ch); }while(0)
     while (*p->s && *p->s != '"') {
         char c = *p->s++;
         if ((unsigned char)c < 0x20) p->error = 1;
@@ -116,32 +149,39 @@ static char *j_parse_str_raw(jparser *p, int is_key) {
     return out;
 }
 
+static void json_free(jval *v);
 static jval *j_parse_val(jparser *p) {
     j_ws(p);
     char c = *p->s;
-    if (c == '"') { jval *v = j_new(J_STR); v->str = j_parse_str_raw(p,0); return v; }
+    int max_depth = p->max_depth > 0 ? p->max_depth : J_MAX_DEPTH;
+    if (c == '"') { jval *v = j_new(p, J_STR); if (!v) return NULL;
+        v->str = j_parse_str_raw(p,0);
+        if (!v->str) { free(v); return NULL; } return v; }
     if (c == '{') {
-        if (++p->depth > J_MAX_DEPTH) { p->error=1; p->depth--; return j_new(J_NULL); }
-        p->s++; jval *v = j_new(J_OBJ);
+        if (++p->depth > max_depth) { p->error=1; p->depth--; return j_new(p, J_NULL); }
+        p->s++; jval *v = j_new(p, J_OBJ);
+        if (!v) { p->depth--; return NULL; }
         int cap = 8;
         v->keys = malloc(cap * sizeof(char*));
-        if (!v->keys) { fprintf(stderr, "OOM parsing JSON object\n"); exit(1); }
+        if (!v->keys) { j_oom(p, "OOM parsing JSON object"); p->depth--; return v; }
         v->kids = malloc(cap * sizeof(jval*));
-        if (!v->kids) { fprintf(stderr, "OOM parsing JSON object\n"); exit(1); }
+        if (!v->kids) { j_oom(p, "OOM parsing JSON object"); p->depth--; return v; }
         j_ws(p);
         if (*p->s == '}') { p->s++; p->depth--; return v; }
         for (;;) {
             j_ws(p);
             if (*p->s != '"') { p->error=1; break; }   /* SEC (GHSA-2qrj): object key must be a quoted string; stop on malformed input */
             char *key = j_parse_str_raw(p,1);
+            if (!key) break;   /* budget/OOM: error set, tree discarded by checked callers */
             j_ws(p); if (*p->s == ':') p->s++; else p->error=1;
             jval *val = j_parse_val(p);
+            if (!val) { free(key); break; }
             if (v->len == cap) { cap *= 2;
                 char **nk = (char**)realloc(v->keys, cap*sizeof(char*));
-                if (!nk) { fprintf(stderr, "OOM parsing JSON object\n"); exit(1); }
+                if (!nk) { j_oom(p, "OOM parsing JSON object"); free(key); json_free(val); break; }
                 v->keys = nk;
                 jval **nc = (jval**)realloc(v->kids, cap*sizeof(jval*));
-                if (!nc) { fprintf(stderr, "OOM parsing JSON object\n"); exit(1); }
+                if (!nc) { j_oom(p, "OOM parsing JSON object"); free(key); json_free(val); break; }
                 v->kids = nc; }
             v->keys[v->len] = key; v->kids[v->len] = val; v->len++;
             j_ws(p);
@@ -154,18 +194,20 @@ static jval *j_parse_val(jparser *p) {
         return v;
     }
     if (c == '[') {
-        if (++p->depth > J_MAX_DEPTH) { p->error=1; p->depth--; return j_new(J_NULL); }
-        p->s++; jval *v = j_new(J_ARR);
+        if (++p->depth > max_depth) { p->error=1; p->depth--; return j_new(p, J_NULL); }
+        p->s++; jval *v = j_new(p, J_ARR);
+        if (!v) { p->depth--; return NULL; }
         int cap = 8;
         v->kids = malloc(cap * sizeof(jval*));
-        if (!v->kids) { fprintf(stderr, "OOM parsing JSON array\n"); exit(1); }
+        if (!v->kids) { j_oom(p, "OOM parsing JSON array"); p->depth--; return v; }
         j_ws(p);
         if (*p->s == ']') { p->s++; p->depth--; return v; }
         for (;;) {
             jval *val = j_parse_val(p);
+            if (!val) break;
             if (v->len == cap) { cap *= 2;
                 jval **nc = (jval**)realloc(v->kids, cap*sizeof(jval*));
-                if (!nc) { fprintf(stderr, "OOM parsing JSON array\n"); exit(1); }
+                if (!nc) { j_oom(p, "OOM parsing JSON array"); json_free(val); break; }
                 v->kids = nc; }
             v->kids[v->len++] = val;
             j_ws(p);
@@ -177,9 +219,9 @@ static jval *j_parse_val(jparser *p) {
         p->depth--;
         return v;
     }
-    if (c == 't' && !strncmp(p->s, "true", 4))  { p->s += 4; jval *v = j_new(J_BOOL); v->boolean = 1; return v; }
-    if (c == 'f' && !strncmp(p->s, "false", 5)) { p->s += 5; jval *v = j_new(J_BOOL); v->boolean = 0; return v; }
-    if (c == 'n' && !strncmp(p->s, "null", 4))  { p->s += 4; return j_new(J_NULL); }
+    if (c == 't' && !strncmp(p->s, "true", 4))  { p->s += 4; jval *v = j_new(p, J_BOOL); if (v) v->boolean = 1; return v; }
+    if (c == 'f' && !strncmp(p->s, "false", 5)) { p->s += 5; jval *v = j_new(p, J_BOOL); if (v) v->boolean = 0; return v; }
+    if (c == 'n' && !strncmp(p->s, "null", 4))  { p->s += 4; return j_new(p, J_NULL); }
     /* numero */
     { const char *start=p->s, *q=start;
       if (*q=='-') q++;
@@ -199,12 +241,12 @@ static jval *j_parse_val(jparser *p) {
       /* 1e9999 is a legal JSON number and strtod returns inf. Checked
        * callers then cast that inf. Legacy json_parse still returns it. */
       if (end==start || end!=q || !isfinite(d)) p->error=1;
-      p->s = end; jval *v = j_new(J_NUM); v->num = d; return v; }
+      p->s = end; jval *v = j_new(p, J_NUM); if (v) v->num = d; return v; }
 }
 
 /* API */
 static jval *json_parse(const char *text, char **arena_out) {
-    jparser p = { text, NULL, 0, 0, 0, 0 };
+    jparser p = { text, NULL, 0, 0, 0, 0, -1, -1, 0, 0 };
     jval *v = j_parse_val(&p);
     if (arena_out) *arena_out = p.arena; else free(p.arena);
     return v;
@@ -265,7 +307,32 @@ static int j_valid_utf8(const char *text) {
  * Keep the existing API's permissive behavior for other engine consumers. */
 static jval *json_parse_checked(const char *text) {
     if (!text || !j_valid_utf8(text)) return NULL;
-    jparser p = { text, NULL, 0, 0, 0, 0 };
+    /* no_exit: a checked caller gets NULL on OOM, never a dead host.
+     * Node/string budgets stay unlimited here (tokenizer.json is
+     * legitimately huge); callers with a known shape use the budgeted
+     * variant below. */
+    jparser p = { text, NULL, 0, 0, 0, 0, -1, -1, 0, 1 };
+    jval *v = j_parse_val(&p);
+    j_ws(&p);
+    if (p.error || *p.s) { json_free(v); v=NULL; }
+    free(p.arena);
+    return v;
+}
+
+/* Checked parse with hard resource budgets: at most max_nodes jval
+ * nodes, max_str_bytes of decoded string bytes (keys + values), and
+ * max_depth nesting. Exceeding any budget (or OOM) returns NULL; the
+ * partial tree is freed here. RSS is then bounded by roughly
+ * max_nodes * (sizeof(jval) + array slots) + max_str_bytes + the input
+ * buffer, whatever the input's amplification shape. A budget <= 0
+ * means unlimited for that dimension. */
+static jval *json_parse_checked_budget(const char *text, long max_nodes,
+                                       long max_str_bytes, int max_depth) {
+    if (!text || !j_valid_utf8(text)) return NULL;
+    jparser p = { text, NULL, 0, 0, 0, 0,
+                  max_nodes > 0 ? max_nodes : -1,
+                  max_str_bytes > 0 ? max_str_bytes : -1,
+                  max_depth, 1 };
     jval *v = j_parse_val(&p);
     j_ws(&p);
     if (p.error || *p.s) { json_free(v); v=NULL; }

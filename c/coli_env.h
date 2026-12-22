@@ -341,6 +341,13 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_LOOKUP_DRAFTS", CE_INT, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_LOOKUP_FORCE", CE_STR, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_MAP_EXPERTS", CE_BOOL, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_MENGER", CE_BOOL, CE_QWEN, 0, NULL},   /* 0 forces Menger Q30P detection off */
+    {"COLI_MENGER_BITS", CE_INT, CE_QWEN | CE_OLMOE, 0, NULL},   /* fixed bitplane level 0,2,4,6,8 */
+    {"COLI_MENGER_FAIL_THREAD_SPAWN", CE_BOOL, CE_QWEN, 0, NULL},   /* B1.4 fault injection: every Menger pool spawn fails, pools degrade */
+    {"COLI_MENGER_MEMINFO", CE_PATH, CE_QWEN, 0, NULL},   /* B1.4: meminfo file for the KV budget's MemAvailable (tests) */
+    {"COLI_MENGER_RESERVE_BYTES", CE_INT, CE_QWEN, 0, NULL},   /* B1.4: explicit reserve kept out of the KV budget */
+    {"COLI_MENGER_THREADS", CE_INT, CE_QWEN, 0, NULL},   /* B1.4: cap for every Menger pool; may only lower available parallelism */
+    {"COLI_MENGER_VERIFY_THREADS", CE_INT, CE_QWEN, 0, NULL},   /* open-time package verification pool; may only lower available parallelism */
     {"COLI_METAL", CE_INT, CE_COLIBRI | CE_GLM53 | CE_INKLING | CE_OLMOE | CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_METAL_GEMM_MIN",              CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_METAL_MOE_EXACT",             CE_BOOL  , CE_COLIBRI                                      , 0             , NULL},

@@ -37,11 +37,12 @@ Genomgående krav i varje steg:
   2026-12-22 (se B1.1/B1.2 nedan); ingen push, ingen onlinekörning.
   Varför: bevisa format, prefix-IO och motorinkoppling i små delar
   innan riktiga Qwen30-filer används, så fel isoleras per del.
-- **Pågår/väntar:** B1.3 cache-identitet och B1.4 kontextgräns kan
-  byggas syntetiskt; B1.5 referens-forward väntar SHA-gröna
-  Qwen30-filer på VM102. Varför vänta: forward på overifierade filer
-  ger siffror man inte kan lita på.
-- **Nästa i ordning:** B1.3 → B1.4 → B1.5 → B2 → B3 → B4 → C
+- **Pågår/väntar:** B1.3/B1.4 klara syntetiskt 2026-12-22. B1.5
+  klar på riktiga Qwen30-filer på VM102 2026-12-22 kväll (se nedan).
+  B2.1 byggd + syntetiskt bevisad 2026-12-22 kväll, väntar
+  Testaren-grind (därför [~], inte [x]). Två småfixar med: NOSTREAM-
+  texten och startkostnadens nonexpert-hash överlappad (se B2.1).
+- **Nästa i ordning:** Testaren på B2.1 → B2.2 → B2.3 → B3 → B4 → C
   (upstream-patch). Varje steg grindas: rött test = stanna, debugga,
   testa igen; aldrig hoppa vidare på rött.
 
@@ -155,36 +156,134 @@ referenslogits mot q8. Uppskattning 250–400 rader, 0,5–1,5 dagar.
   Engine/meta-tester städar tempkataloger (addCleanup rmtree);
   q30p/slot-tester respekterar TMPDIR och faller rent i stället för
   segfault på full /tmp. Riktiga paket/nonexpert prövas i B1.5.
-- [ ] B1.3 Cache-identitet: manifest repo+revision+formatversion i
-  slot-nyckel; hash på nonexpert.safetensors/config/tokenizer
-  (manifestet hashar bara experter); safetensors-header-validering.
-  Bevis: byt revision i syntetiskt manifest → cache-miss, aldrig träff
-  på gammal modell; korrupt nonexpert-header avvisas.
-  Felsökning: nyckel-logging. Stopp: gammal cache svarar för ny modell.
-- [ ] B1.4 Kontextgräns ≤1 024 i första piloten; KV-budget explicit
-  (192 KiB/token) mot MemAvailable; fallibel trådpool-start eller
-  explicit trådreservation (ingen pool-panic vid spawn-fel).
-  Bevis: kontext 1 025 avvisas rent; spawn-fel ger fel, inte krasch.
-  Stopp: OOM eller panic i stället för rent avslag.
-- [ ] B1.5 [VÄNTAR SHA-GRÖNT] Referens-forward på riktiga filer:
-  q8 uniformt, liten prompt, teacher forcing 128 tokens svenska/
-  engelska, KL/top1 mot pilot/numpy-referens. Kräver Bruce-nedladdning
-  klar + båda SHA-kontroller gröna på VM102 /srv/models.
-  Bevis: KL/top1 inom tolerans; RSS och byte/token loggade.
-  Felsökning: lager-för-lager hidden-state-jämförelse mot referens;
-  första avvikande lager är felet. Stopp: KL-avvikelse utan förklaring.
+- [x] B1.3 Cache-identitet (syntetiskt bevis 2026-12-22, Testaren
+  först RÖTT sedan fixat). Identitetsdigest SHA-256 över repo+revision+
+  formatversion+manifest+nonexpert+config+meta+generation_config+
+  tokenizer+tokenizer_config+chat_template; slot stämplas i
+  cache_publish och slot_indexed missar på annan identitet. ALLA
+  expertpaket verifieras vid open mot package_bytes+package_sha256
+  (parallell pool clampad till available parallelism, env kan bara
+  sänka), exakt entry-mängd lager×experter, extra shard/index/gguf.json
+  vägras, strikt safetensors-header, JSON-budget mot amplifiering,
+  segment/edge error-return för config/meta/identity. TOCTOU efter
+  open kräver immutable/read-only mount under serve.
+  Bevis: identity-test + engine 26/26 ASan/UBSan -Werror, container
+  bit-identisk golden, byteflip routat/oroutat vägras, L48E0 vägras,
+  dot-shard overlay vägras, resident miss/restamp testad.
+  Riktig katalog/startkostnad prövas i B1.5.
+- [x] B1.4 Kontextgräns/KV-budget/trådpool (syntetiskt bevis
+  2026-12-22, Testaren först RÖTT sedan fixat). Kontext ≤1024 alla
+  Menger-vägar utan tyst clamp (serve logprobs/gateway explicit
+  max_tokens inkluderat), malformed ref vägras före forward, KV
+  192 KiB/token f32, kumulativ budget mot MemAvailable minus reserv
+  före allokering, expertcache+KV en prissättning, ensure_kv fallibel
+  med transient peak/rollback, attn-scratch exakt stride, trådar
+  clampade till available parallelism och spawn-fel degraderar.
+  Bevis: engine 36/36 normal + ASan/UBSan detect_leaks=0, gateway
+  10/10, budget/identity/segment gröna, container golden bit-identisk.
+  Riktig RAM/startkostnad prövas i B1.5 på VM102 med Hermes-reservation.
+- [x] B1.5 Referens-forward på riktiga filer (VM102 2026-12-22 kväll).
+  Symlink-view `~/qwen30-view` → `/srv/models/qwen30-bitplanes`
+  (ingen kopia, modeller read-only), meta genererad i viewen.
+  Första riktiga körningen hittade formatfel i B1.3: verklig manifest
+  har `gate_cosine` som objekt {2,4,6,8} (9 noder/entry), syntetisk
+  fixture hade skalär (budget 8/entry). Fix: budget 12/entry +
+  objektvalidering, fixture uppdaterad till verklig form, identity-
+  test grönt igen. Därefter: identity sha256=7e26a9e5…,
+  6 144 paket / 29 897 244 672 byte verifierade vid öppning på
+  17,6–25,6 s (16 trådar). Greedy q8: prompt "The capital of
+  France is Paris. The capital of Sweden is" → Stockholm, Madrid,
+  Rome… (logits-argmax; textutskrift tom i NOSTREAM, separat bugg).
+  32 tokens: 0,81 tok/s, TTFT 27,9 s, peak RSS 12,37 GB, cache-hit
+  85,4 %. Teacher forcing 128 engelska tokens, DUMP-logits:
+  q4 mot q8 mean KL 0,121214, top1 ändrad 22/128 (17,2 %);
+  q6 mot q8 mean KL 0,021897, top1 11/128 (8,6 %). Peak RSS TF
+  16,8–17,0 GB, hit ~93 %. KL är mot q8 (inte BF16) och dense-
+  trunk kvantiseras int8 vid laddning, så absolut KL underskattar
+  mot BF16. Hermes healthz ok under/efter. Ingen push.
 
 ## B2 — Byte-prissatt expertcache + q0-skip
 
 Mål: slot bär nivå och byte; governorn kan zooma per slot.
 Uppskattning B2a 300–500 rader, 1–2 dagar.
 
-- [ ] B2.1 Slot får `bits` + `bytes`; `expert_fetch(layer,eid,bits)`.
-  Träff lägre nivå än begärd = uppgradering med delta-IO; högre =
-  använd som är eller zooma ut i RAM utan IO.
-  Bevis: syntetisk cache-test, delta-byte exakt, ingen omläsning av
-  redan residenta plan. Felsökning: byte-räknare per fetch.
-  Stopp: uppgradering läser om hela experten.
+- [~] B2.1 Slot får `bits` + `bytes`; `expert_fetch_bits(layer,eid,
+  bits,out,hold,&bytes_read)` (syntetiskt bevis 2026-12-22 kväll,
+  Testaren-grind återstår). Slot: `menger_bits` {-1 = ingen Menger-
+  expert, annars 0/2/4/6/8} + `menger_bytes` = resident prefix
+  (skalor+plan, header exkluderad, `menger_q30_level_bytes`); sätts
+  av load/upgrade före publish, rensas av cache_hide. Befintliga
+  anropare går via `expert_fetch`-wrappern på fast `c.menger_bits`
+  = oförändrat beteende; Menger av = container-golden bit-identisk
+  (engine-testet). Semantik (vald säkrast, dokumenterad i koden):
+  lägre resident ≥q2 = delta-uppgradering i plats, läser exakt
+  header 40 B + saknade plan (`menger_q30_upgrade_slot` →
+  `q30p_upgrade_level`), skalor/residenta plan läses aldrig om;
+  högre resident = används som är, 0 IO, innehåll orört (uppackad
+  int8-compute kostar lika oavsett nivå, trunkering skulle bara
+  förstöra precision); q0 begärd mot högre resident = exakt
+  RAM-zoom till nollslot, 0 IO (fast-q0-semantik bevarad; B2.2:s
+  skip sker före fetch); q0/ostämplad resident mot nivå = full
+  prefixladdning (q0 har inga skalor/midpoint-bas att delta från).
+  Mutation väntar busy==0 (koder skrivs aldrig under en beräknande
+  hållare; anropare får inte hålla samma expert och fetcha högre),
+  sloten göms under IO (unevictable), samtidig fetch av samma
+  expert väntar på g_pl_engine och träffar publicerad slot i
+  stället för dubbelladdning. Byte-räknare per fetch via
+  `bytes_read` + kumulativt `menger_fetch_bytes`/`menger_upgrades`
+  på Model. PILOT/preload laddar fortfarande fast nivå och
+  uppgraderar inte resident lägre slot — det är B3:s
+  preload-wiring ({prob,to_bits,generation,bytes}).
+  Bevis: nytt `c/tests/test_menger_q30_cache.c` (syntetiska paket
+  hidden128/inter768/group128, riktiga expert_fetch_bits):
+  q2-miss 82 984 B = 40+prefix, q2→q6 147 496 B = 40+147 456
+  delta-plan och slot == direkt q6 (koder+skalor), q4-mot-q6 och
+  q2-mot-q8 0 IO orört innehåll, q0-zoom 0 IO nollslot,
+  q0→q4 156 712 B full prefix, wrapper fast q4/q8, busy-hållen
+  uppgradering väntar (koder orörda) och slutför efter release
+  med exakt header+delta, kumulativa byte exakta. Grönt
+  -Wall -Wextra -Werror (projektets -Wno-unused-*) + ASan/UBSan
+  detect_leaks=0. Hela sviten: bitplane/preload/q30p/slot/budget/
+  identity gröna (+ASan/UBSan slot/q30p/identity), meta 9/9,
+  engine 37/37 normal (container-golden c9220f66… bit-identisk)
+  och ASan/UBSan-engine+segment (se körlogg i rapporten).
+  Felsökning: byte-räknare per fetch. Stopp: uppgradering läser
+  om hela experten — inträffade inte (delta exakt bevisad).
+- [x] Småfix NOSTREAM (2026-12-22): orsaken var inte undertryckt
+  text av design utan delad ström — slututskriftens "Text :"-etikett
+  gick till stderr men `print_decoded` skrev texten till stdout, så
+  stderr-loggen visade tom text (B1.5) när stdout fångades separat.
+  Fix: `print_decoded_to(FILE*)`; icke-stream-grenen skriver etikett
+  + text till stderr (som Generated/Ids/statistik redan gjorde),
+  streaming orörd (token till stdout i realtid), ref-läget orört
+  (stdout). Bevis: engine-test `test_nostream_prints_generated_text`
+  (NOSTREAM: icke-tom Text-rad på stderr, ingen Text på stdout;
+  streaming: header stderr + text stdout) + cache-testets
+  print_decoded_to mot tmpfile.
+- [~] Småfix startkostnad identity/paketverifiering (2026-12-22,
+  överlappning byggd, VM102-mätning återstår vid nästa riktiga
+  körning): uppmätt B1.5 paketverifiering 17,6–25,6 s för
+  29 897 244 672 B på 16 trådar (1,1–1,6 GiB/s) av totalt ~45–60 s
+  start. Resten, i ordning: nonexpert-hashen sekventiellt EFTER
+  paketpoolen (~3,1 GB BF16 dense, en enda SHA-256-ström, skalär
+  SHA — lokalt mätt ~140 MB/s/kärna på delad CPU, uppskattat
+  8–12 s på VM102-kärna, ej uppmätt där), därefter nonexpert-
+  inläsning + BF16→int8-kvantisering (andra läsningen av samma
+  fil), tokenizer-parse och småfiler. Fix utan försvagad SHA:
+  nonexpert-hashen kör nu på 1 tråd ur samma available-parallelism-
+  budget medan paketpoolen använder resten (15+1 på VM102; env-
+  reservationer respekteras, budget 1 = sekventiellt som förut,
+  spawn-fel/fault-injection degraderar sekventiellt, felprecedens
+  paket-före-nonexpert bevarad och testad). Samma byte hashas,
+  samma digest, ingen SHA-cache. Medvetet INTE gjort: chunk-
+  parallell SHA (ändrar digest-semantiken), SHA-NI-dispatch i
+  delade evidence_digest.h (större portabilitetsyta, mät
+  överlappningen först; memcpy-fastpath i SHA-update mättes utan
+  vinst lokalt och återställdes), fusion hash+inläsning av
+  nonexpert (kräver 3 GB buffert/omstrukturering av model_init).
+  Identity-loggen skriver totaltid + verify_seconds, så nästa
+  riktiga körning mäter vinsten direkt. TSan kunde inte köras i
+  denna miljö (unexpected memory mapping, inget race-utslag).
 - [ ] B2.2 q0-skip utan renorm: q0-slot = ingen slot; moe hoppar över
   experten, router-vikter orörda efter norm_topk (ingen omnormering).
   Bevis: q0 på rank 6–7 ändrar logits exakt som referensberäkning utan

@@ -26,6 +26,8 @@
 #include <stdint.h>
 #include <time.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <stdarg.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -44,6 +46,24 @@
  * -- which is why Q36_MAXT still defaults far below this. */
 #define QWEN36_ATTN_MAX_CTX 262144
 #define QWEN36_DEFAULT_MAX_CTX 8192
+#include "menger_budget.h"  /* B1.4: pilot context/KV/thread budget, pure logic */
+/* Menger mode is known before Cfg exists on some paths (main's banner
+ * prints the context ceiling before load_cfg runs), so the mode is a
+ * process global beside Cfg.menger_q30p: main's directory detection
+ * and load_cfg set it, load_cfg clears it for a container. Every
+ * context/KV/thread guard below keys on it or on the Cfg flag. */
+static int g_menger_q30p_mode = 0;
+/* Live Menger models (main's, Segment engines'): the mode stands
+ * while any is alive, so opening a container beside a Menger
+ * engine -- or destroying the Menger one -- cannot flip the
+ * process-global guards (context clamp, f32 KV, thread caps)
+ * under the survivor. Set at load_cfg/main detection for the
+ * first model; counted at model_init_range success, released at
+ * Segment destroy. */
+static int g_menger_live_models = 0;
+static void menger_mode_refresh(void) {
+    if (g_menger_live_models > 0) g_menger_q30p_mode = 1;
+}
 /* A speculative verify's rows: the picked token and up to seven MTP/lookup drafts.
  * A rejection after row k restores the state the verify copied after that row. */
 #define Q36_SPEC_ROWS 8
@@ -60,7 +80,13 @@ static int qwen36_max_ctx(void) {
     const char *e = getenv("Q36_MAXT");
     int v = (e && *e) ? atoi(e) : g_q36_default_ctx;
     if (v < 1) v = g_q36_default_ctx;
-    return v > QWEN36_ATTN_MAX_CTX ? QWEN36_ATTN_MAX_CTX : v;
+    if (v > QWEN36_ATTN_MAX_CTX) v = QWEN36_ATTN_MAX_CTX;
+    /* B1.4: the Menger pilot context is at most 1024 on every path.
+     * Q36_MAXT above that is refused at open (menger_env_refusal),
+     * so this clamp only bounds the defaults (8192, a Clef raise);
+     * a request past the ceiling is refused, never truncated. */
+    if (g_menger_q30p_mode && v > MENGER_CTX_MAX) v = MENGER_CTX_MAX;
+    return v;
 }
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
 #include <sys/resource.h>
@@ -92,6 +118,8 @@ static int qwen36_max_ctx(void) {
 #include "route_trace.h"   /* the tier's expert history (.coli_usage), kept only while the tier is on */
 #include "draft_vocab.h"   /* the tokens the MTP head scores for a draft (Q36_MTP_VOCAB) */
 #include "expert_ffn.h"    /* routed experts: planar int4 kernel + layer runner */
+#include "menger_q30_slot.h" /* Menger Q30P bitplane experts (B1.2); inert unless the dir is one */
+#include "menger_q30_identity.h" /* B1.3 cache identity: slot stamp + manifest/nonexpert gate */
 #include "expert_store.h"  /* leases on the GGUF experts the CPU MoE reads */
 #include "idot.h"          /* integer dot kernels for the dense trunk (COLI_DENSE_IDOT, COLI_DENSE_BITS) */
 #include "qwen38_vision.h" /* the ViT: the same tower in Qwen3.5/3.6/3.8 (#1757) */
@@ -660,21 +688,110 @@ static void encode_text(const char *text,int **out_ids,int *out_n){
 }
 
 /* Load Qwen tokenizer.json and build an id->piece table from model.vocab
- * and added_tokens. Merges are irrelevant for decoding. */
-static void load_tokenizer(const char *path){
+ * and added_tokens. Merges are irrelevant for decoding.
+ *
+ * Menger mode (menger=1, main() only — the Edge adapter refuses
+ * Menger dirs): this load runs BEFORE the identity gate (text
+ * prompts encode before model_init), so it carries the gate's own
+ * bounds itself: the identity byte cap, a node/string/depth-budgeted
+ * checked parse, vocab/merges/added counts below half the fixed
+ * encoder hash tables, and exact-integer ids in range. A crafted
+ * tokenizer therefore refuses loudly here instead of amplifying
+ * into RSS (or probing a full hash table forever) ahead of the
+ * gate. Non-Menger keeps the legacy permissive load exactly. */
+static void load_tokenizer(const char *path, int menger){
+    if (menger) {
+        struct stat tok_st;
+        if (stat(path, &tok_st) != 0 || !S_ISREG(tok_st.st_mode)) {
+            fprintf(stderr, "[menger] tokenizer %s is not a regular "
+                            "file -- refusing\n", path);
+            exit(1);
+        }
+    }
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[tok] cannot open %s\n", path); return; }
+    if (!f) {
+        if (menger) {
+            fprintf(stderr, "[menger] cannot open tokenizer %s -- refusing\n", path);
+            exit(1);
+        }
+        fprintf(stderr, "[tok] cannot open %s\n", path); return;
+    }
     fseek(f,0,SEEK_END); long n = ftell(f); fseek(f,0,SEEK_SET);
-    char *buf = malloc(n+1);
-    if (fread(buf,1,(size_t)n,f) != (size_t)n) { /* ignore short read */ }
+    if (menger && (n < 2 || (uint64_t)n > MENGER_ID_TOKENIZER_MAX)) {
+        fprintf(stderr, "[menger] %s is %ld bytes, outside 2..%llu "
+                        "identity cap -- refusing\n", path, n,
+                (unsigned long long)MENGER_ID_TOKENIZER_MAX);
+        fclose(f); exit(1);
+    }
+    if (n < 0) { fclose(f); fprintf(stderr, "[tok] cannot size %s\n", path); return; }
+    char *buf = malloc((size_t)n+1);
+    if (!buf) { fclose(f); fprintf(stderr, "[tok] OOM reading %s\n", path); exit(1); }
+    if (fread(buf,1,(size_t)n,f) != (size_t)n) {
+        if (menger) {
+            fprintf(stderr, "[menger] short read of %s -- refusing\n", path);
+            fclose(f); free(buf); exit(1);
+        }
+        /* ignore short read, as before */
+    }
     buf[n] = 0; fclose(f);
     char *arena = NULL;
-    jval *root = json_parse(buf, &arena);
+    jval *root = menger
+        ? json_parse_checked_budget(buf, MENGER_ID_TOKENIZER_NODES,
+                                    MENGER_ID_TOKENIZER_STR,
+                                    MENGER_ID_TOKENIZER_DEPTH)
+        : json_parse(buf, &arena);
+    if (menger && (!root || root->t != J_OBJ)) {
+        fprintf(stderr, "[menger] %s is not a JSON object within the "
+                        "identity parse budget -- refusing\n", path);
+        json_free(root); free(buf); exit(1);
+    }
     jval *model = json_get(root, "model"); if (!model) model = root;
     jval *vocab = json_get(model, "vocab");
     if (!vocab) vocab = json_get(model, "tokens");
-    if (!vocab) { fprintf(stderr, "[tok] no model.vocab/tokens in %s\n", path); free(buf); return; }
+    if (!vocab) {
+        fprintf(stderr, "[tok] no model.vocab/tokens in %s\n", path);
+        json_free(root); free(buf); free(arena);
+        if (menger) exit(1);
+        return;
+    }
     jval *adds = json_get(root, "added_tokens");
+    if (menger) {
+        /* Table/id bounds (see the header comment): counts below
+         * half the fixed 1<<19 encoder tables, ids exact integers
+         * a cast cannot overflow. Checked before any table is
+         * sized from these numbers. */
+        jval *merges0 = json_get(model, "merges");
+        int bad = (vocab->t != J_OBJ && vocab->t != J_ARR) ||
+                  vocab->len < 1 ||
+                  vocab->len > MENGER_ID_TOKENIZER_TABLE_MAX ||
+                  (merges0 && (merges0->t != J_ARR ||
+                               merges0->len > MENGER_ID_TOKENIZER_TABLE_MAX)) ||
+                  (adds && (adds->t != J_ARR ||
+                            adds->len > MENGER_ID_TOKENIZER_TABLE_MAX));
+        for (int i = 0; !bad && vocab->t == J_OBJ && i < vocab->len; i++) {
+            jval *id = vocab->kids[i];
+            bad = !id || id->t != J_NUM || !isfinite(id->num) ||
+                  floor(id->num) != id->num || id->num < 0 ||
+                  id->num > (double)(1 << 21);
+        }
+        for (int i = 0; !bad && vocab->t == J_ARR && i < vocab->len; i++)
+            bad = !vocab->kids[i] || vocab->kids[i]->t != J_STR;
+        for (int i = 0; !bad && adds && i < adds->len; i++) {
+            jval *t = adds->kids[i];
+            jval *id = t && t->t == J_OBJ ? json_get(t, "id") : NULL;
+            jval *content = t && t->t == J_OBJ ? json_get(t, "content") : NULL;
+            bad = !id || id->t != J_NUM || !isfinite(id->num) ||
+                  floor(id->num) != id->num || id->num < 0 ||
+                  id->num > (double)(1 << 21) ||
+                  (content && content->t != J_STR);
+        }
+        if (bad) {
+            fprintf(stderr, "[menger] %s vocab/merges/added_tokens are "
+                            "outside the identity table/id bounds "
+                            "-- refusing\n", path);
+            json_free(root); free(buf); exit(1);
+        }
+    }
     {   /* Flint's pre-tokenizer: a Split of \p{N}{1,3} first, and the punctuation class later */
         jval *pt = json_get(root, "pre_tokenizer"), *seq = pt ? json_get(pt, "pretokenizers") : NULL;
         int digits = 0, ps = 0;
@@ -717,6 +834,7 @@ static void load_tokenizer(const char *path){
     }
 
     g_tok = calloc((size_t)mx+1, sizeof(char*));
+    if (!g_tok) { fprintf(stderr, "[tok] OOM sizing %d ids\n", mx + 1); exit(1); }
     if (vocab->t == J_OBJ){
         for (int i=0;i<vocab->len;i++){ int id=(int)vocab->kids[i]->num; if(id>=0 && id<=mx) g_tok[id]=strdup(vocab->keys[i]); }
     } else {
@@ -789,7 +907,8 @@ static void load_tokenizer(const char *path){
     build_byte_sym();
 
     fprintf(stderr, "[tok] loaded %d pieces (max id %d) from %s\n", vocab->len, mx, path);
-    free(buf);
+    json_free(root);   /* every retained string above is a strdup/copy */
+    free(buf); free(arena);
 }
 
 /* The tokenizer a GGUF carries (tokenizer.ggml.tokens / merges / token_type),
@@ -986,9 +1105,10 @@ static int decode_range(const int *arr, int from, int to, char *ob, int obsz){
     return o;
 }
 
-/* Append bytes to a buffer and flush any complete UTF-8 codepoints; any
- * trailing partial sequence is left in the buffer for the next call. */
-static void out_bytes(unsigned char *buf, int *bn, const unsigned char *b, int n){
+/* Append bytes to a buffer and flush any complete UTF-8 codepoints to
+ * `fp`; any trailing partial sequence is left in the buffer for the
+ * next call. */
+static void out_bytes_to(FILE *fp, unsigned char *buf, int *bn, const unsigned char *b, int n){
     for (int k=0; k<n; k++){
         if (*bn < 16) buf[(*bn)++] = b[k];
         int j = 0;
@@ -998,23 +1118,26 @@ static void out_bytes(unsigned char *buf, int *bn, const unsigned char *b, int n
             else if ((lead & 0xE0) == 0xC0) need = 2;
             else if ((lead & 0xF0) == 0xE0) need = 3;
             else if ((lead & 0xF8) == 0xF0) need = 4;
-            else { putchar(buf[j]); memmove(buf+j, buf+j+1, *bn-j-1); (*bn)--; continue; }
+            else { fputc(buf[j], fp); memmove(buf+j, buf+j+1, *bn-j-1); (*bn)--; continue; }
             if (j+need > *bn) break;
-            fwrite(buf+j, 1, (size_t)need, stdout);
+            fwrite(buf+j, 1, (size_t)need, fp);
             memmove(buf+j, buf+j+need, *bn-j-need);
             *bn -= need;
         }
     }
 }
 
-static void print_decoded(const int *arr, int from, int to){
+static void print_decoded_to(FILE *fp, const int *arr, int from, int to){
     unsigned char buf[16]; int bn = 0;
     for (int i=from;i<to;i++){
         unsigned char tmp[256]; int tn = 0;
         decode_id_to_bytes(arr[i], tmp, &tn);
-        out_bytes(buf, &bn, tmp, tn);
+        out_bytes_to(fp, buf, &bn, tmp, tn);
     }
-    if (bn) fwrite(buf, 1, (size_t)bn, stdout);
+    if (bn) fwrite(buf, 1, (size_t)bn, fp);
+}
+static void print_decoded(const int *arr, int from, int to){
+    print_decoded_to(stdout, arr, from, to);
 }
 
 /* Streaming variants: emit one token at a time. In OpenAI mode each token is
@@ -1051,7 +1174,7 @@ static void stream_token(int id){
     if (!g_tok){ printf("%d ", id); fflush(stdout); return; }
     unsigned char tmp[256]; int tn = 0;
     decode_id_to_bytes(id, tmp, &tn);
-    out_bytes(g_sbuf, &g_sbn, tmp, tn);
+    out_bytes_to(stdout, g_sbuf, &g_sbn, tmp, tn);
     fflush(stdout);   /* make streaming visible immediately even when piped */
 }
 static void stream_flush(void){ if (g_sbn){ fwrite(g_sbuf, 1, (size_t)g_sbn, stdout); g_sbn = 0; } }
@@ -1177,6 +1300,17 @@ typedef struct {
      * (dn_conv_dim = hidden channels, dn_convk taps), the layers carry no DN_rec. */
     int lfm3, rot_full;
     float theta_swa;
+    /* Menger Q30P (B1): the snapshot dir carries manifest.json +
+     * nonexpert.safetensors and experts are bitplane packages read at the
+     * fixed level menger_bits (COLI_MENGER_BITS, default 8). Set only by
+     * load_cfg's detection + load_meta's explicit-field guard; 0 for every
+     * Colibri container and GGUF, whose behaviour is unchanged. */
+    int menger_q30p, menger_bits;
+    /* B1.3: repo/revision the meta was generated from, copied by
+     * menger_meta_guard; model_init_range refuses when the manifest
+     * on disk names a different model than the meta beside it. */
+    char menger_repo[MENGER_ID_REPO_CAP];
+    char menger_revision[MENGER_ID_REVISION_CAP];
 } Cfg;
 /* a recurrent layer's state cells: DeltaNet's [vh, kdim, vdim] recurrence; an LFM3 conv layer has
  * none and keeps one cell, so DN_rec[i] marks every layer with a state (its ring in DN_conv) */
@@ -1271,7 +1405,25 @@ typedef struct {
  * only weight copy a slot holds when the shared kernel is active; g/u/d and
  * g4/u4/d4 are then NULL. */
 typedef struct { int eid; int pinned; int is_int4; int8_t *g, *u, *d; uint8_t *g4, *u4, *d4; uint8_t *pw; float *gs, *us, *ds; uint64_t used;
+                 uint8_t menger_identity[32]; /* B1.3: identity digest of the model these bytes came
+                                                 from, stamped at publish; a Menger lookup whose stamp
+                                                 differs from the model's identity is a miss, so a
+                                                 resident slot can never answer for another revision.
+                                                 Zero (and unchecked) outside Menger mode. */
                  unsigned busy; /* callers computing from this slot (expert_hold): never evicted */
+                 int menger_bits;      /* B2.1: resident Q30P level {0,2,4,6,8}; -1 when the slot
+                                          holds no Menger expert (container/GGUF/hidden). Set by
+                                          load_expert_merged_bits / the upgrade path before
+                                          cache_publish, cleared by cache_hide. */
+                 uint64_t menger_bytes; /* B2.1: resident prefix bytes at menger_bits (scales +
+                                          planes, header excluded; menger_q30_level_bytes).
+                                          0 for q0 and outside Menger mode. The unpacked int8
+                                          slot costs the same RAM at any level -- this prices
+                                          IO/residency, not slot RAM (B2.3/B2b). */
+                 uint8_t menger_loading; /* B2.1-fix: a loader owns this hidden slot
+                                          between cache_hide and cache_publish; a
+                                          byte-cap-evicted slot is hidden with this
+                                          clear and may be reused by a later miss. */
                  uint8_t *gqe;  /* GGUF mode: the expert, [gate | up | down] in their held types (GqExp hg/hu/hd) */
                  int8_t *t8; float *t8s; int t8_eid;   /* GGUF mode, the Vulkan tier: gqe as int8 with one scale per 32 weights (gq_slot_i8),
                                                           or as the file's rows when gqe holds them interleaved (vk_slot_src), for expert t8_eid - 1 */
@@ -1319,6 +1471,7 @@ typedef struct {
     kv_prefix kvp;
     int *mpos, mpos_len, rope_delta;
     int *ring_pos;
+    uint64_t menger_kv_bytes;   /* B1.4: budget reservation held, 0 outside Menger */
 } Q36Seq;
 typedef struct { Q36Seq *seq; int pos; } Q36Row;
 /* serve_mux's conversations (defined with it, below), for the chains that keep each
@@ -1330,6 +1483,9 @@ static int g_q36_mux_cur;
 typedef struct {
     Cfg c;
     shards S;
+    char *menger_dir;   /* Q30P package directory (c.menger_q30p), else NULL */
+    uint8_t menger_identity[32];  /* B1.3 cache identity digest (menger_q30_identity.h) */
+    char menger_identity_hex[65]; /* the same, for key logging */
     int quant_bits;
     float *embed, *final_norm;
     uint16_t *embed_h;      /* COLI_DENSE_BITS=16: the table in f16, embed is NULL */
@@ -1357,6 +1513,28 @@ typedef struct {
      * a CPU step, a snapshot, a reset that must not be undone). */
     uint8_t *dn_dev_fresh, *dn_host_stale; int dn_dev;
     uint64_t clock, hits, miss;
+    uint64_t menger_fetch_bytes; /* B2.1: cumulative disk bytes read for experts,
+                                    all sources (demand + upgrade + PILOT + preload);
+                                    hits 0. The per-source split is the four
+                                    counters below; the total is their sum. */
+    uint64_t menger_upgrades;    /* B2.1: delta upgrades served (q0->level full loads excluded) */
+    uint64_t menger_demand_bytes;   /* B2.1-fix: full prefix loads by demand fetches
+                                       (misses and q0->level full reloads) */
+    uint64_t menger_upgrade_bytes;  /* B2.1-fix: header+delta bytes of delta upgrades */
+    uint64_t menger_pilot_bytes;    /* B2.1-fix: disk bytes PILOT loads read */
+    uint64_t menger_preload_bytes;  /* B2.1-fix: disk bytes Q36_PRELOAD loads read */
+    uint64_t menger_q0_zooms;       /* B2.1-fix: resident slots zoomed to q0 in RAM (0 IO) */
+    uint64_t menger_q0_skips;       /* B2.2: routed experts skipped at q0 in moe
+                                       (no fetch, no compute, weights not renormalised) */
+    uint64_t menger_resident_bytes; /* B2.3: sum of menger_bytes over published slots,
+                                       maintained by cache_publish/cache_hide */
+    uint64_t menger_cache_byte_cap; /* B2.3: resident-prefix byte budget from the
+                                       MemAvailable expert room at init; 0 = unset
+                                       (outside Menger mode / unit tests) */
+    int *menger_level_of;           /* B2.2: optional per-expert desired level
+                                       [n_layers*n_experts], -1 = fixed c.menger_bits.
+                                       The B3 governor hook writes it; moe's serial
+                                       path reads it. NULL = fixed level for all. */
     RouteStats route;          /* CACHE_ROUTE / ROUTE_AGREE meters */
     /* Telemetria per la dashboard (Brain/Profile): tempo di lettura esperti
      * accumulato dall'avvio, e bitmap degli esperti toccati nel turno. */
@@ -1371,6 +1549,7 @@ typedef struct {
     kv_prefix kvp;
     float *attn_sc;            /* [attn_sc_thr * kv_cap] score rows, one per thread */
     int attn_sc_thr;
+    uint64_t menger_kv_bytes;   /* B1.4: KV budget reservation held by ensure_kv/segment scratch */
     float *attn_sc_grp;        /* reusable grouped-GQA score scratch [threads * gq * len] */
     size_t attn_sc_grp_cap;
     double dense_load_s;
@@ -1498,7 +1677,21 @@ static _Thread_local int tl_loader_thread = 0;   /* set on PILOT pool threads: t
  * maths and the token ids are unchanged: only the order in which misses are served differs. */
 static int par_load_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("PAR_LOAD"); on = !(e && *e == '0'); } return on; }
 static int pf_chunk(void) { static int n = -1; if (n < 0) { const char *e = getenv("PF_CHUNK"); n = e ? atoi(e) : 8; if (n < 1) n = 1; if (n > 64) n = 64; } return n; }
-static int pilot_threads(void) { static int n = -1; if (n < 0) { const char *e = getenv("PILOT_THREADS"); n = e ? atoi(e) : 1; if (n < 1) n = 1; if (n > 16) n = 16; } return n; }
+/* B1.4 budget machinery, defined with the KV helpers below */
+typedef struct { void *(*fn)(void *); int arg_is_index; } MengerSpawn;
+static int menger_clamp_threads(long requested);
+static int menger_spawn_one(int index, void *ctx);
+static void menger_testhook_warn(const char *name, const char *value);
+static int pilot_threads(void) {
+    const char *e = getenv("PILOT_THREADS");
+    long n = e ? atol(e) : 1;
+    /* B1.4: in Menger mode the pool is 1..available_parallelism and
+     * the env may only lower it; outside, the historical 1..16. */
+    if (g_menger_q30p_mode) return menger_clamp_threads(n);
+    if (n < 1) n = 1; if (n > 16) n = 16;
+    return (int)n;
+}
+static int g_pilot_failed = 0;   /* spawn failed: prefetch off, demand loads stand */
 static int g_wide  = 1;
 /* CACHE_ROUTE family, same names and defaults as the GLM engine (docs/CACHE_ROUTE.md). */
 static int   g_cache_route = 0;
@@ -1553,6 +1746,13 @@ static Slot *slot_indexed(Model *m, int layer, int eid) {
 #endif
     int i = lc->slot_by_expert[eid];
     if (i < 0 || i >= lc->n || lc->slots[i].eid != eid) return NULL;
+    /* B1.3: (layer, eid) is only half the Menger slot key; the other
+     * half is the model identity stamped at publish. A stamp from
+     * another revision/config/tokenizer/nonexpert is a miss. */
+    if (m->c.menger_q30p &&
+        !menger_q30_identity_match(m->menger_identity,
+                                   lc->slots[i].menger_identity))
+        return NULL;
     return &lc->slots[i];
 }
 
@@ -1567,14 +1767,35 @@ static void cache_unindex(Model *m, int layer, Slot *s) {
 static void cache_hide(Model *m, int layer, Slot *s) {
     cache_unindex(m, layer, s);
     s->eid = -1;
+    memset(s->menger_identity, 0, sizeof s->menger_identity);
+    s->menger_bits = -1;   /* B2.1: hidden bytes answer for no level */
+    /* B2.3: a published slot's prefix bytes leave the resident total.
+     * Every load path hides before it (re)loads and publishes after,
+     * so the subtraction pairs with cache_publish's addition. */
+    if (s->menger_bytes && m->menger_resident_bytes >= s->menger_bytes)
+        m->menger_resident_bytes -= s->menger_bytes;
+    else if (s->menger_bytes)
+        m->menger_resident_bytes = 0;   /* bookkeeping drift: never underflow */
+    s->menger_bytes = 0;
 }
 
 static void cache_publish(Model *m, int layer, Slot *s, int eid) {
     LCache *lc = &m->cache[layer];
     cache_unindex(m, layer, s);
     s->eid = eid;
+    s->menger_loading = 0;   /* B2.1-fix: the load that hid it is done */
+    /* B1.3 stamp: the bytes just loaded belong to this model's
+     * identity; slot_indexed refuses them for any other. */
+    if (m->c.menger_q30p)
+        memcpy(s->menger_identity, m->menger_identity,
+               sizeof s->menger_identity);
+    else
+        memset(s->menger_identity, 0, sizeof s->menger_identity);
     if (lc->slot_by_expert && eid >= 0 && eid < m->c.n_experts)
         lc->slot_by_expert[eid] = (int)(s - lc->slots);
+    /* B2.3: the slot's prefix bytes (stamped by the load/upgrade/zoom
+     * that filled it, before this publish) join the resident total. */
+    m->menger_resident_bytes += s->menger_bytes;
 }
 
 /* A slot someone is computing from, as colibri.c's ESlot.in_flight: taken
@@ -1606,17 +1827,92 @@ static int slot_victim(const LCache *lc, int layer, int allow_pinned) {
     return dev >= 0 ? dev : lru;
 }
 
+/* ---- B2.1-fix: per-expert in-flight registry -------------------------
+ * The old marker was ONE global (g_pl_engine): a demand load of expert
+ * A, then one of expert B (overwriting the marker), then a second fetch
+ * of A no longer saw A as loading and duplicate-loaded it into an
+ * orphan slot. PILOT's realload kept no marker at all. Now every
+ * loader -- demand fetch, PILOT, Q36_PRELOAD -- registers (model,
+ * layer, eid) here before it hides its slot and unregisters when it
+ * publishes, all under g_pilot_mx, so a fetch of an expert that is
+ * already being read waits and then hits the published slot. The
+ * registry is a small linear array: entries are bounded by the number
+ * of loader threads, so a scan is cheaper than the lock around it. */
+typedef struct { Model *m; int layer, eid; } InflightEntry;
+static InflightEntry *g_inflight;
+static int g_inflight_n, g_inflight_cap;
+
+static int inflight_index_locked(const Model *m, int layer, int eid) {
+    for (int i = 0; i < g_inflight_n; i++)
+        if (g_inflight[i].m == m && g_inflight[i].layer == layer &&
+            g_inflight[i].eid == eid)
+            return i;
+    return -1;
+}
+static int inflight_contains_locked(const Model *m, int layer, int eid) {
+    return inflight_index_locked(m, layer, eid) >= 0;
+}
+/* 1 when this caller now owns the load, 0 when another loader does. */
+static int inflight_register_locked(Model *m, int layer, int eid) {
+    if (inflight_index_locked(m, layer, eid) >= 0) return 0;
+    if (g_inflight_n == g_inflight_cap) {
+        int ncap = g_inflight_cap ? g_inflight_cap * 2 : 64;
+        InflightEntry *grown = realloc(g_inflight,
+                                       (size_t)ncap * sizeof *grown);
+        if (!grown) { fprintf(stderr, "OOM in-flight registry\n"); exit(1); }
+        g_inflight = grown; g_inflight_cap = ncap;
+    }
+    g_inflight[g_inflight_n].m = m;
+    g_inflight[g_inflight_n].layer = layer;
+    g_inflight[g_inflight_n].eid = eid;
+    g_inflight_n++;
+    return 1;
+}
+static void inflight_clear_locked(const Model *m, int layer, int eid) {
+    int i = inflight_index_locked(m, layer, eid);
+    if (i >= 0) g_inflight[i] = g_inflight[--g_inflight_n];
+}
+
+/* B2.3: make room under the resident-prefix byte cap for `incoming`
+ * more bytes, evicting LRU slots (never busy ones, never `exclude`).
+ * Caller holds g_pilot_mx. Eviction is cache_hide only: the slot's
+ * buffers stay allocated (RAM is priced by slot count, B1.4), its
+ * prefix bytes leave the resident total. Stops when the cap is met
+ * or no victim remains -- the load then proceeds anyway, because the
+ * cap prices a budget, it must never corrupt or refuse a demand. */
+static void menger_evict_for_bytes_locked(Model *m, int layer,
+                                          Slot *exclude,
+                                          uint64_t incoming) {
+    if (!m->c.menger_q30p || !m->menger_cache_byte_cap) return;
+    LCache *lc = &m->cache[layer];
+    if (exclude) slot_hold(exclude);   /* the victim scan skips busy slots */
+    while (m->menger_resident_bytes + incoming > m->menger_cache_byte_cap) {
+        int lru = slot_victim(lc, layer, 0);
+        if (lru < 0) lru = slot_victim(lc, layer, 1);
+        if (lru < 0) break;
+        cache_hide(m, layer, &lc->slots[lru]);
+    }
+    if (exclude) slot_release(exclude);
+}
+
 static void ensure_pilot_worker_started(Model *m) {
-    if (!pilot_m) {
+    if (!pilot_m && !g_pilot_failed) {
         pilot_m = m;
         const int nw = pilot_threads();
-        for (int i = 0; i < nw; i++) {
-            pthread_t t;
-            if (pthread_create(&t, NULL, pilot_worker, NULL) != 0) {
-                fprintf(stderr, "Error: Failed to create pilot prefetch worker thread\n");
-                exit(1);
-            }
-            pthread_detach(t);
+        MengerSpawn spawn = { pilot_worker, 0 };
+        const int created = menger_pool_start(nw, menger_spawn_one,
+                                              &spawn);
+        if (created < nw)
+            fprintf(stderr, "[pilot] prefetch pool degraded: %d of "
+                    "%d worker threads started (spawn failure); "
+                    "demand loads continue\n", created, nw);
+        if (!created) {
+            /* No worker will ever drain the queue: prefetch off,
+             * cleanly, instead of the old exit(1) or a queue that
+             * fills and strands is_queued marks. */
+            g_pilot_failed = 1;
+            g_pilot = 0;
+            pilot_m = NULL;
         }
     }
 }
@@ -1690,6 +1986,12 @@ static inline float *falloc(int64_t n) { return coli_falloc(n); }
  * q36_kv_es() bytes, and these helpers read and write them as floats. */
 static int g_q36_kv16 = -1;
 static inline int q36_kv16(void) {
+    /* B1.4: Menger KV is float32, always -- the pilot compares
+     * against float32 references, and its budget is priced at
+     * 192 KiB/token for Qwen30 (48 layers x 4 KV heads x 256 dims
+     * x 4 bytes). Q36_KV=f16 in Menger mode is refused at open
+     * (menger_env_refusal), never silently halved. */
+    if (g_menger_q30p_mode) return 0;
     if (g_q36_kv16 < 0) { const char *e = getenv("Q36_KV"); g_q36_kv16 = !(e && !strcmp(e, "f32")); }
     return g_q36_kv16;
 }
@@ -1706,6 +2008,414 @@ static inline void q36_kv_axpy(float *y, float a, const void *base, int64_t idx,
     if (q36_kv16()) { kv16_axpy(y, a, (const uint16_t *)base + idx, n); return; }
     const float *v = (const float *)base + idx;
     for (int i = 0; i < n; i++) y[i] += a * v[i];
+}
+
+/* ---- B1.4 pilot budget: context, KV bytes, threads (menger_budget.h) ----
+ * The pure arithmetic lives in the header; here are the env, the
+ * meminfo file and the process-wide cumulative reservation. The
+ * budget total is fixed at the first reservation from the
+ * MemAvailable of that moment minus the explicit reserve, and every
+ * KV/scratch allocation in Menger mode reserves against it before
+ * allocating and releases on free, so several conversations or
+ * segment sessions cannot each pass a check the sum would fail.
+ * COLI_MENGER_MEMINFO=<path> points the MemAvailable read at a fake
+ * meminfo (tests); COLI_MENGER_RESERVE_BYTES sets the reserve;
+ * COLI_MENGER_THREADS caps every pool (may only lower);
+ * COLI_MENGER_FAIL_THREAD_SPAWN=1 is fault injection for the
+ * spawn-failure proof; COLI_MENGER_FAIL_KV_ALLOC=<n> fails the
+ * n-th ensure_kv allocation once (the growth-rollback proof).
+ * All are validated at open. */
+static int menger_env_refusal(char *err, size_t err_cap) {
+    static const char *const thread_envs[] = {
+        "COLI_MENGER_THREADS", "PILOT_THREADS", "Q36_PRELOAD_THREADS",
+        "COLI_MENGER_VERIFY_THREADS", NULL
+    };
+    const char *e;
+    uint64_t v;
+    if ((e = getenv("Q36_MAXT")) != NULL &&
+        (menger_parse_u64(e, &v) || v < 1 || v > MENGER_CTX_MAX)) {
+        snprintf(err, err_cap, "[menger] Q36_MAXT=%s is not an integer "
+                 "in 1..%d (the pilot context ceiling) -- refusing",
+                 e, MENGER_CTX_MAX);
+        return 1;
+    }
+    if ((e = getenv("Q36_KV")) != NULL && strcmp(e, "f32")) {
+        snprintf(err, err_cap, "[menger] Q36_KV=%s: Menger KV is "
+                 "float32 (192 KiB/token on Qwen30); unset it or set "
+                 "f32 -- refusing", e);
+        return 1;
+    }
+    for (int i = 0; thread_envs[i]; i++)
+        if ((e = getenv(thread_envs[i])) != NULL &&
+            (menger_parse_u64(e, &v) || v < 1)) {
+            snprintf(err, err_cap, "[menger] %s=%s is not a positive "
+                     "thread count -- refusing", thread_envs[i], e);
+            return 1;
+        }
+    if ((e = getenv("COLI_MENGER_RESERVE_BYTES")) != NULL &&
+        menger_parse_u64(e, &v)) {
+        snprintf(err, err_cap, "[menger] COLI_MENGER_RESERVE_BYTES=%s "
+                 "is not a byte count -- refusing", e);
+        return 1;
+    }
+    if ((e = getenv("COLI_MENGER_MEMINFO")) != NULL && !*e) {
+        snprintf(err, err_cap, "[menger] COLI_MENGER_MEMINFO is empty "
+                 "-- refusing");
+        return 1;
+    }
+    if ((e = getenv("COLI_MENGER_FAIL_THREAD_SPAWN")) != NULL &&
+        strcmp(e, "0") && strcmp(e, "1")) {
+        snprintf(err, err_cap, "[menger] "
+                 "COLI_MENGER_FAIL_THREAD_SPAWN=%s is not exactly 0 "
+                 "or 1 -- refusing", e);
+        return 1;
+    }
+    if ((e = getenv("COLI_MENGER_FAIL_KV_ALLOC")) != NULL &&
+        (menger_parse_u64(e, &v) || v < 1)) {
+        snprintf(err, err_cap, "[menger] "
+                 "COLI_MENGER_FAIL_KV_ALLOC=%s is not a positive "
+                 "allocation ordinal -- refusing", e);
+        return 1;
+    }
+    return 0;
+}
+
+/* The thread ceiling every Menger pool obeys: available
+ * parallelism, lowered by COLI_MENGER_THREADS when set. */
+static int menger_thread_cap(void) {
+    long avail = menger_id_available_parallelism();
+    long cap = 0;
+    const char *e = getenv("COLI_MENGER_THREADS");
+    uint64_t v;
+    if (e && !menger_parse_u64(e, &v) && v >= 1)
+        cap = v > 1000000 ? 1000000 : (long)v;
+    return menger_thread_count(avail, avail, cap);
+}
+static int menger_clamp_threads(long requested) {
+    return menger_thread_count(requested,
+                               menger_id_available_parallelism(),
+                               menger_thread_cap());
+}
+/* OpenMP's team is a pool too: OMP_NUM_THREADS may only lower it in
+ * Menger mode, never widen it past available parallelism. */
+static void menger_clamp_omp(void) {
+#ifdef _OPENMP
+    int cap = menger_thread_cap();
+    if (omp_get_max_threads() > cap) {
+        fprintf(stderr, "[menger] OpenMP team %d clamped to %d "
+                "(available parallelism; COLI_MENGER_THREADS may "
+                "only lower it)\n", omp_get_max_threads(), cap);
+        omp_set_num_threads(cap);
+    }
+#endif
+}
+
+/* One detached worker spawn for menger_pool_start. A failure --
+ * real, or injected by COLI_MENGER_FAIL_THREAD_SPAWN=1 in Menger
+ * mode -- returns the error; the pool degrades, nothing aborts. */
+static int menger_spawn_one(int index, void *ctx) {
+    MengerSpawn *s = (MengerSpawn *)ctx;
+    const char *fail = getenv("COLI_MENGER_FAIL_THREAD_SPAWN");
+    if (g_menger_q30p_mode && fail && !strcmp(fail, "1")) {
+        menger_testhook_warn("COLI_MENGER_FAIL_THREAD_SPAWN", fail);
+        return EAGAIN;
+    }
+    pthread_t t;
+    int rc = pthread_create(&t, NULL, s->fn,
+                            s->arg_is_index ? (void *)(intptr_t)index
+                                            : NULL);
+    if (!rc) pthread_detach(t);
+    return rc;
+}
+
+/* KV bytes per token for this model's geometry (attention layers
+ * only), at the element size q36_kv_es() actually allocates. */
+static uint64_t menger_kv_per_token_range(const Model *m, int begin,
+                                          int end) {
+    int attn = 0;
+    if (begin < 0) begin = 0;
+    if (end > m->c.n_layers) end = m->c.n_layers;
+    for (int i = begin; i < end; i++)
+        if (m->c.is_attn && m->c.is_attn[i]) attn++;
+    return menger_kv_bytes_per_token(attn, m->c.kv_heads,
+                                     m->c.k_head_dim, m->c.v_head_dim,
+                                     (uint64_t)q36_kv_es());
+}
+static uint64_t menger_kv_per_token(const Model *m) {
+    return menger_kv_per_token_range(m, 0, m->c.n_layers);
+}
+/* The whole reservation one conversation of `rows` positions holds:
+ * KV rows, the prefix record, and (with_scratch, the Model's own
+ * state) the attention score rows plus the grouped-GQA scratch at
+ * their bounded size. 0 on overflow/invalid geometry. */
+static uint64_t menger_kv_state_bytes_range(const Model *m, int rows,
+                                            int with_scratch,
+                                            int begin, int end) {
+    uint64_t kv = menger_kv_bytes(
+        menger_kv_per_token_range(m, begin, end), rows);
+    if (!kv) return 0;
+    uint64_t total;
+    if (menger_checked_add(kv, (uint64_t)rows * sizeof(int), &total))
+        return 0;
+    if (with_scratch) {
+        int thr = 1;
+#ifdef _OPENMP
+        thr = omp_get_max_threads();
+        if (thr < 1) thr = 1;
+        if (m->c.menger_q30p && thr > menger_thread_cap())
+            thr = menger_thread_cap();
+#endif
+        /* Exact grouped width: q_per_kv as attention_scores_ctx
+         * computes it (its gq never exceeds this), priced at the
+         * exact padded stride (menger_scratch_bytes), not rows. */
+        int gq = m->c.kv_heads > 0 ? m->c.q_heads / m->c.kv_heads : 1;
+        if (gq < 1) gq = 1;
+        uint64_t scratch = menger_scratch_bytes(thr, gq, rows);
+        if (!scratch || menger_checked_add(total, scratch, &total))
+            return 0;
+    }
+    return total;
+}
+static uint64_t menger_kv_state_bytes(const Model *m, int rows,
+                                      int with_scratch) {
+    return menger_kv_state_bytes_range(m, rows, with_scratch, 0,
+                                       m->c.n_layers);
+}
+
+/* The budget epoch, process-wide and mutex-guarded (Segment hosts
+ * create sessions/engines from several threads; the reservation
+ * counter is the one accounting every KV allocation shares). */
+static pthread_mutex_t g_menger_budget_mx = PTHREAD_MUTEX_INITIALIZER;
+static int g_menger_budget_init = 0;
+static uint64_t g_menger_budget_avail, g_menger_budget_reserve;
+static uint64_t g_menger_kv_reserved = 0;
+/* Test hooks must never be silent in a production log: a fake
+ * meminfo or injected spawn failure changes what the budget and
+ * the pools do, so each warns once per process when it bites. */
+static void menger_testhook_warn(const char *name, const char *value) {
+    static int warned_meminfo = 0, warned_spawn = 0, warned_kv = 0;
+    int *slot = !strcmp(name, "COLI_MENGER_MEMINFO") ? &warned_meminfo
+              : !strcmp(name, "COLI_MENGER_FAIL_KV_ALLOC") ? &warned_kv
+                                                     : &warned_spawn;
+    if (*slot) return;
+    *slot = 1;
+    fprintf(stderr, "[menger] WARNING: test hook %s=%s is active; "
+            "this is not the machine's real %s\n", name, value,
+            !strcmp(name, "COLI_MENGER_MEMINFO") ? "MemAvailable"
+            : !strcmp(name, "COLI_MENGER_FAIL_KV_ALLOC")
+                                                 ? "KV allocation"
+                                                 : "thread spawn");
+}
+/* ensure_kv fault injection (tests): COLI_MENGER_FAIL_KV_ALLOC=<n>
+ * makes the n-th allocation of an ensure_kv growth fail, once --
+ * mid-growth, after earlier layers already allocated -- so the
+ * rollback (old KV whole, peak reservation handed back, a repeated
+ * ensure succeeding) is proven, not assumed. One-shot per arming:
+ * the countdown re-arms only when the env value changes (unset
+ * then set again re-arms the same ordinal). Menger mode only;
+ * outside it the hook is inert and ensure_kv allocates as before.
+ * ensure_kv runs on one thread per Model, so the countdown needs
+ * no lock. Returns 1 when this allocation must fail. */
+static int menger_kv_alloc_should_fail(int menger) {
+    if (!menger) return 0;
+    static uint64_t countdown = 0;
+    static char armed[32] = "";
+    const char *e = getenv("COLI_MENGER_FAIL_KV_ALLOC");
+    if (!e || !*e) { armed[0] = 0; countdown = 0; return 0; }
+    if (strcmp(e, armed)) {
+        uint64_t v;
+        snprintf(armed, sizeof armed, "%s", e);
+        countdown = menger_parse_u64(e, &v) ? 0 : v;
+        if (countdown) menger_testhook_warn(
+            "COLI_MENGER_FAIL_KV_ALLOC", e);
+    }
+    if (!countdown) return 0;
+    return --countdown == 0;
+}
+static void *menger_kv_calloc(int menger, size_t n, size_t size) {
+    return menger_kv_alloc_should_fail(menger) ? NULL
+                                               : calloc(n, size);
+}
+static void *menger_kv_malloc(int menger, size_t size) {
+    return menger_kv_alloc_should_fail(menger) ? NULL
+                                               : malloc(size);
+}
+static float *menger_kv_falloc(int menger, int64_t n) {
+    return menger_kv_alloc_should_fail(menger) ? NULL
+                                               : coli_falloc_try(n);
+}
+/* Price the epoch. Caller holds g_menger_budget_mx. While a
+ * reservation is held the priced total stands; with nothing
+ * reserved every call re-reads MemAvailable (menger_budget_reprice)
+ * -- a peek that reserved nothing leaves no stale total behind,
+ * and a refused price poisons nothing. */
+static int menger_budget_open_locked(char *err, size_t err_cap) {
+    if (!menger_budget_reprice(g_menger_kv_reserved,
+                               g_menger_budget_init))
+        return 0;
+    const char *path = getenv("COLI_MENGER_MEMINFO");
+    if (path && *path) menger_testhook_warn("COLI_MENGER_MEMINFO", path);
+    if (!path || !*path) path = "/proc/meminfo";
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        g_menger_budget_init = 0;
+        snprintf(err, err_cap, "[menger] cannot read %s for "
+                 "MemAvailable (%s): the KV budget cannot be "
+                 "verified -- refusing", path, strerror(errno));
+        return -1;
+    }
+    char buf[65536];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    int truncated = !feof(f);   /* more meminfo than the buffer: the
+                                 * MemAvailable in hand might not be
+                                 * the file's only one -- refuse */
+    int read_err = ferror(f);
+    fclose(f);
+    buf[n] = 0;
+    uint64_t avail;
+    if (truncated || read_err || memchr(buf, 0, n) ||
+        menger_meminfo_available(buf, &avail)) {
+        g_menger_budget_init = 0;
+        snprintf(err, err_cap, "[menger] %s carries no parseable "
+                 "MemAvailable: the KV budget cannot be verified "
+                 "-- refusing", path);
+        return -1;
+    }
+    uint64_t reserve = menger_default_reserve(avail);
+    const char *e = getenv("COLI_MENGER_RESERVE_BYTES");
+    if (e && menger_parse_u64(e, &reserve)) {
+        g_menger_budget_init = 0;
+        snprintf(err, err_cap, "[menger] "
+                 "COLI_MENGER_RESERVE_BYTES=%s is not a byte count "
+                 "-- refusing", e);
+        return -1;
+    }
+    int changed = !g_menger_budget_init ||
+                  avail != g_menger_budget_avail ||
+                  reserve != g_menger_budget_reserve;
+    g_menger_budget_avail = avail;
+    g_menger_budget_reserve = reserve;
+    g_menger_budget_init = 1;
+    if (changed)
+        fprintf(stderr, "[menger] KV budget: MemAvailable %llu bytes "
+                "(%s) minus explicit reserve %llu%s = %llu bytes for KV "
+                "and its scratch\n",
+                (unsigned long long)avail, path,
+                (unsigned long long)reserve,
+                e ? " (COLI_MENGER_RESERVE_BYTES)"
+                  : " (default max(16 MiB, MemAvailable/16))",
+                (unsigned long long)(avail > reserve ? avail - reserve : 0));
+    return 0;
+}
+/* Would `need` more bytes fit? 0 fits, -1 refusal with every number
+ * named. Does not reserve; menger_kv_reserve does both. A peek with
+ * nothing reserved re-prices the epoch (see above), so its answer
+ * is never a stale moment's. */
+static int menger_kv_budget_peek(uint64_t need, char *err, size_t err_cap) {
+    pthread_mutex_lock(&g_menger_budget_mx);
+    int rc = menger_budget_open_locked(err, err_cap);
+    if (!rc && !menger_budget_fits(need, g_menger_kv_reserved,
+                                   g_menger_budget_avail,
+                                   g_menger_budget_reserve)) {
+        snprintf(err, err_cap, "[menger] KV budget exceeded: need %llu "
+                 "more bytes, %llu already reserved, MemAvailable %llu "
+                 "minus explicit reserve %llu -- refusing before "
+                 "allocating (no OOM, no truncation)",
+                 (unsigned long long)need,
+                 (unsigned long long)g_menger_kv_reserved,
+                 (unsigned long long)g_menger_budget_avail,
+                 (unsigned long long)g_menger_budget_reserve);
+        rc = -1;
+    }
+    pthread_mutex_unlock(&g_menger_budget_mx);
+    return rc;
+}
+static int menger_kv_reserve(uint64_t need, char *err, size_t err_cap) {
+    pthread_mutex_lock(&g_menger_budget_mx);
+    int rc = menger_budget_open_locked(err, err_cap);
+    if (!rc && !menger_budget_fits(need, g_menger_kv_reserved,
+                                   g_menger_budget_avail,
+                                   g_menger_budget_reserve)) {
+        snprintf(err, err_cap, "[menger] KV budget exceeded: need %llu "
+                 "more bytes, %llu already reserved, MemAvailable %llu "
+                 "minus explicit reserve %llu -- refusing before "
+                 "allocating (no OOM, no truncation)",
+                 (unsigned long long)need,
+                 (unsigned long long)g_menger_kv_reserved,
+                 (unsigned long long)g_menger_budget_avail,
+                 (unsigned long long)g_menger_budget_reserve);
+        rc = -1;
+    }
+    if (!rc) {
+        uint64_t total;
+        if (menger_checked_add(g_menger_kv_reserved, need, &total)) {
+            snprintf(err, err_cap, "[menger] KV budget reservation "
+                     "overflows -- refusing");
+            rc = -1;
+        } else g_menger_kv_reserved = total;
+    }
+    pthread_mutex_unlock(&g_menger_budget_mx);
+    return rc;
+}
+/* Fail-closed release: more than is reserved keeps the whole
+ * reservation standing (menger_budget_release) and says so; the
+ * epoch re-prices only when an exact release empties it. */
+static int menger_kv_release(uint64_t bytes) {
+    if (!bytes) return 0;
+    pthread_mutex_lock(&g_menger_budget_mx);
+    uint64_t total;
+    int rc = menger_budget_release(g_menger_kv_reserved, bytes, &total);
+    if (rc) {
+        fprintf(stderr, "[menger] WARNING: releasing %llu KV budget "
+                "bytes with only %llu reserved; keeping the "
+                "reservation (accounting bug, fail-closed)\n",
+                (unsigned long long)bytes,
+                (unsigned long long)g_menger_kv_reserved);
+    } else {
+        g_menger_kv_reserved = total;
+        if (!total) g_menger_budget_init = 0;
+    }
+    pthread_mutex_unlock(&g_menger_budget_mx);
+    return rc;
+}
+/* The priced epoch's numbers, for expert-cache sizing inside the
+ * same MemAvailable (no double-counting): 0 with avail/reserve/
+ * reserved set, -1 with err when the budget cannot be priced. */
+static int menger_budget_snapshot(uint64_t *avail, uint64_t *reserve,
+                                  uint64_t *reserved,
+                                  char *err, size_t err_cap) {
+    pthread_mutex_lock(&g_menger_budget_mx);
+    int rc = menger_budget_open_locked(err, err_cap);
+    if (!rc) {
+        *avail = g_menger_budget_avail;
+        *reserve = g_menger_budget_reserve;
+        *reserved = g_menger_kv_reserved;
+    }
+    pthread_mutex_unlock(&g_menger_budget_mx);
+    return rc;
+}
+
+/* B2.1-fix: exact RAM bytes one expert slot allocates in Menger mode.
+ * slot_ensure_allocated's Menger layout is the int8 block (the xf/int4
+ * tiers are guarded off for Q30P): codes gate+up+down =
+ * 3*eh*inter int8 bytes, plus the f32 group scales
+ * (2*scale_count_gu + scale_count_d). The B1.4 cache pricing used
+ * the int4 form (codes/2), underpricing every Qwen30 slot by
+ * ~1.94x (Testaren's B2.1 gate accounting) -- an auto cap sized
+ * from it could over-commit the expert room and OOM VM102. Pure
+ * arithmetic, unit-tested against the allocator's own counts. */
+static uint64_t menger_slot_ram_bytes(int eh, int inter, int expert_gs,
+                                      int expert_down_bits,
+                                      int expert_down_gs) {
+    uint64_t codes = 3 * (uint64_t)eh * (uint64_t)inter;
+    uint64_t gu = expert_gs
+        ? (uint64_t)inter * (uint64_t)((eh + expert_gs - 1) / expert_gs)
+        : (uint64_t)inter;
+    int dgs = expert_down_bits ? expert_down_gs : expert_gs;
+    uint64_t dd = dgs
+        ? (uint64_t)eh * (uint64_t)((inter + dgs - 1) / dgs)
+        : (uint64_t)eh;
+    return codes + (2 * gu + dd) * sizeof(float);
 }
 
 /* y[1,O] = x[1,I] @ W^T with W quantized: q[O,I] int8 + scale per row.
@@ -1845,6 +2555,10 @@ static int xf_mode(Model *m) {
     const char *e = getenv("QWEN_EXPERT_KERNEL");
     int on = !(e && *e == '0');
     Cfg *c = &m->c;
+    /* Menger Q30P slots are int8 codes with gs=128 scales; the planar
+     * int4 kernel wants gs=64 packed rows. Off explicitly, not only by
+     * the gs check below, so a future gs change cannot re-enable it. */
+    if (c->menger_q30p) on = 0;
     if (c->expert_gs != XF_BLOCK || !xf_layout_ok(q36_eh(c)) || !xf_layout_ok(c->inter)) on = 0;
     if (on) {
         int probe = -1;
@@ -1896,6 +2610,7 @@ static int xf_run_mode(Model *m) { return xf_r16(m) ? XF_MODE_R16 : xf_a32(m) ? 
 static int64_t g_pw_gp;   /* bytes of one planar matrix (gate, up or down) in a slot's pw */
 static const uint8_t *gq_slot_file_rows(Model *m, int layer, Slot *e);
 static void tier_offer_slot(Model *m, int layer, int eid, Slot *s) {
+    if (m->c.menger_q30p) return;   /* B1: CUDA tier off for Q30P slots (gs=128) */
     if (g_gguf) {   /* a GGUF's experts: the file's rows (gq_slot_file_rows), no scales */
         if (!s->gqe) return;
         const uint8_t *b = gq_slot_file_rows(m, layer, s);
@@ -2651,9 +3366,45 @@ static inline int q36_dense_l(const Cfg *c, int layer) { return c->dense_layer &
 static float softplus_f(float z) { return z > 20.f ? z : log1pf(expf(z)); }
 
 /* ---------- loading ---------- */
+/* Config/meta refusal channel. main() wants the historical behaviour:
+ * message on stderr, exit(1). The Segment/Edge adapters embed this
+ * engine in a host process, where a corrupt config.json or
+ * qwen36_meta.json must be an error RETURN, not the host's death —
+ * so their preliminary load_cfg/load_meta/validate_cfg runs under
+ * q36_cfg_load_guarded (below, with the adapters), which arms this
+ * thread-local jump; q36_cfg_die then longjmps with the message
+ * instead of exiting. Only the config/meta load path routes through
+ * here (CFG_NEED, req_num, load_cfg/load_meta's own refusals);
+ * weight loading and the forward pass keep their exit(1)s, which is
+ * the documented remaining boundary for adapter hosts. The message
+ * text is identical on both paths. */
+static _Thread_local jmp_buf *g_cfg_jmp;
+static _Thread_local char g_cfg_err[1024];
+static void q36_cfg_die(const char *fmt, ...)
+    __attribute__((noreturn, format(printf, 1, 2)));
+static void q36_cfg_die(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_cfg_err, sizeof g_cfg_err, fmt, ap);
+    va_end(ap);
+    if (g_cfg_jmp) longjmp(*g_cfg_jmp, 1);
+    fprintf(stderr, "%s\n", g_cfg_err);
+    exit(1);
+}
+/* CFG_NEED's failure: "[cfg] <msg> -- refusing", as before. */
+static void q36_cfg_need_fail(const char *fmt, ...)
+    __attribute__((noreturn, format(printf, 1, 2)));
+static void q36_cfg_need_fail(const char *fmt, ...) {
+    char msg[768];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    q36_cfg_die("[cfg] %s -- refusing", msg);
+}
 static double req_num(jval *r, const char *k){
     jval *v=json_get(r,k);
-    if(!v||v->t!=J_NUM){ fprintf(stderr,"config.json: missing or non-numeric \"%s\"\n",k); exit(1); }
+    if(!v||v->t!=J_NUM) q36_cfg_die("config.json: missing or non-numeric \"%s\"",k);
     return v->num;
 }
 /* The tokens the model ends a turn with, as it declares them: config.json's and
@@ -2674,27 +3425,124 @@ static void model_eos_json(const jval *v) {
     else if (v->t == J_ARR)
         for (int k = 0; k < v->len; k++) if (v->kids[k] && v->kids[k]->t == J_NUM) model_eos_add((long)v->kids[k]->num);
 }
-/* generation_config.json beside config.json, when there is one */
-static void model_eos_file(const char *snap, const char *name) {
+/* generation_config.json beside config.json, when there is one.
+ * Menger mode: this parse runs before the identity gate, so it is
+ * byte-capped at the identity cap and node/string/depth-budgeted,
+ * and a present-but-unparseable file refuses loudly (its
+ * eos_token_id steers stopping; silently dropping it would change
+ * generation under a valid identity). Non-Menger keeps the legacy
+ * permissive read exactly. */
+static void model_eos_file(const char *snap, const char *name, int menger) {
     char path[2048]; snprintf(path, sizeof(path), "%s/%s", snap, name);
+    if (menger) {
+        struct stat gen_st;
+        if (stat(path, &gen_st) != 0) return;   /* absent: identity marker */
+        if (!S_ISREG(gen_st.st_mode))
+            q36_cfg_die("[menger] %s is not a regular file -- refusing", path);
+    }
     FILE *f = fopen(path, "rb"); if (!f) return;
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (menger && (n <= 0 || n > (long)MENGER_ID_GENCFG_MAX)) {
+        fclose(f);
+        q36_cfg_die("[menger] %s is %ld bytes, outside 1..%u -- refusing",
+                    path, n, MENGER_ID_GENCFG_MAX);
+    }
     if (n <= 0 || n > (16L << 20)) { fclose(f); return; }
     char *buf = malloc((size_t)n + 1);
-    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return; }
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf); fclose(f);
+        if (menger) q36_cfg_die("[menger] short read of %s -- refusing", path);
+        return;
+    }
     buf[n] = 0; fclose(f);
-    char *arena = NULL; jval *r = json_parse(buf, &arena);
+    char *arena = NULL;
+    jval *r = menger ? json_parse_checked_budget(buf, MENGER_ID_GENCFG_NODES,
+                                                 MENGER_ID_GENCFG_STR,
+                                                 MENGER_ID_GENCFG_DEPTH)
+                     : json_parse(buf, &arena);
+    if (menger && (!r || r->t != J_OBJ)) {
+        json_free(r); free(buf);
+        q36_cfg_die("[menger] %s is not a JSON object within the "
+                    "identity parse budget -- refusing", path);
+    }
     if (r) model_eos_json(json_get(r, "eos_token_id"));
+    json_free(r);
     free(buf); free(arena);
 }
+static void menger_config_guard(jval *r);   /* defined with the B1.1 guard below */
 static void load_cfg(Cfg *c, const char *snap) {
     char path[2048]; snprintf(path, sizeof(path), "%s/config.json", snap);
-    FILE *f = fopen(path, "rb"); if(!f){perror(path);exit(1);}
+    /* Menger detection first (file presence only), so a Menger
+     * config is size-capped and regular-file-checked before any
+     * parser (or a FIFO fopen) sees it: the identity gate's caps
+     * must not be reachable only after an unbounded parse amplified
+     * a crafted file into RSS. */
+    c->menger_q30p = 0; c->menger_bits = 8;
+    {
+        const char *me = getenv("COLI_MENGER");
+        if (me && strcmp(me, "0") && strcmp(me, "1"))
+            q36_cfg_die("[menger] COLI_MENGER=%s is not exactly 0 or 1 "
+                        "-- refusing", me);
+        if (!(me && !strcmp(me, "0")) && menger_q30_detect(snap)) {
+            int bits = menger_q30_bits_parse(getenv("COLI_MENGER_BITS"));
+            if (bits < 0)
+                q36_cfg_die("[menger] COLI_MENGER_BITS=%s is not one of "
+                            "0,2,4,6,8 -- refusing",
+                            getenv("COLI_MENGER_BITS"));
+            c->menger_q30p = 1; c->menger_bits = bits;
+        }
+    }
+    /* A container beside a live Menger model must not clear the
+     * mode under it (g_menger_live_models); a Menger open sets it. */
+    if (c->menger_q30p) g_menger_q30p_mode = 1;
+    else if (!g_menger_live_models) g_menger_q30p_mode = 0;
+    if (c->menger_q30p) {
+        /* B1.4: the pilot budget env is validated at open, before
+         * any allocation it governs; the OpenMP team is clamped
+         * to available parallelism (env may only lower it). */
+        char budget_err[512];
+        if (menger_env_refusal(budget_err, sizeof budget_err))
+            q36_cfg_die("%s", budget_err);
+        menger_clamp_omp();
+    }
+    if (c->menger_q30p) {
+        struct stat cfg_st;
+        if (stat(path, &cfg_st) == 0 && !S_ISREG(cfg_st.st_mode))
+            q36_cfg_die("[menger] %s is not a regular file -- refusing", path);
+    }
+    FILE *f = fopen(path, "rb"); if(!f) q36_cfg_die("%s: %s", path, strerror(errno));
     fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
-    if(n<0 || n>(256L<<20)){ fprintf(stderr,"%s: config.json missing or larger than 256 MB\n",path); exit(1); }
-    char *buf = malloc((size_t)n+1); if(!buf){ fprintf(stderr,"OOM reading %s\n",path); exit(1); }
-    if(fread(buf,1,(size_t)n,f)!=(size_t)n){ fprintf(stderr,"%s: short read\n",path); exit(1); } buf[n]=0; fclose(f);
-    char *arena=NULL; jval *r = json_parse(buf, &arena);
+    if(n<0 || n>(256L<<20)) q36_cfg_die("%s: config.json missing or larger than 256 MB",path);
+    if (c->menger_q30p && (n <= 0 || n > (long)MENGER_ID_CONFIG_MAX))
+        q36_cfg_die("[menger] %s is %ld bytes, outside 1..%u identity "
+                    "cap -- refusing", path, n, MENGER_ID_CONFIG_MAX);
+    char *buf = malloc((size_t)n+1); if(!buf) q36_cfg_die("OOM reading %s",path);
+    if(fread(buf,1,(size_t)n,f)!=(size_t)n) q36_cfg_die("%s: short read",path);
+    buf[n]=0; fclose(f);
+    /* Menger: budgeted checked parse — this runs before the identity
+     * gate, so the byte cap alone must not be the only bound (a 4 MiB
+     * "0,0,..." config would amplify ~32x into jval nodes). */
+    char *arena=NULL;
+    jval *r = c->menger_q30p
+        ? json_parse_checked_budget(buf, MENGER_ID_CONFIG_NODES,
+                                    MENGER_ID_CONFIG_STR,
+                                    MENGER_ID_CONFIG_DEPTH)
+        : json_parse(buf, &arena);
+    /* Menger Q30P detection (B1.1) runs BEFORE any config numeric is cast:
+     * manifest.json + nonexpert.safetensors in the snapshot dir.
+     * COLI_MENGER, when set, must be exactly "0" (force off; the expert
+     * loader then fails loudly on the missing merged_weight tensors, as
+     * before) or "1" (detection on, the default) -- anything else is a
+     * startup error, never a silent interpretation. The fixed level is
+     * parsed here so an invalid COLI_MENGER_BITS is likewise a startup
+     * error. In Menger mode the config numerics are range-checked as
+     * integers/finite positives before the casts below can truncate or
+     * overflow; load_meta then refuses a Menger dir whose
+     * qwen36_meta.json is absent, inexplicit or carries a dialect field
+     * this path does not implement, so the Qwen3.6 defaults below can
+     * never run a Qwen3-MoE by accident. (Detection itself ran above,
+     * before the parse, for the size cap.) */
+    if (c->menger_q30p) menger_config_guard(r);
     c->hidden    = (int)req_num(r,"hidden_size");
     c->n_layers  = (int)req_num(r,"num_hidden_layers");
     c->vocab     = (int)req_num(r,"vocab_size");
@@ -2712,31 +3560,40 @@ static void load_cfg(Cfg *c, const char *snap) {
         char meta[2048]; snprintf(meta, sizeof(meta), "%s/qwen36_meta.json", snap);
         FILE *mf = fopen(meta, "rb");
         if (mf) fclose(mf);
-        else {
+        else if (!c->menger_q30p) {   /* Menger: load_meta names the generator */
             jval *q = json_get(r, "quantization"), *mt = json_get(r, "model_type");
             const char *type = mt && mt->t == J_STR ? mt->str : "?";
             if ((q && q->t == J_OBJ) || json_get(r, "mlx_export")) {
-                fprintf(stderr, "[cfg] %s: an MLX checkpoint (model_type %s: group-affine weights packed in 32-bit words, "
-                                "the Apple Silicon build), which qwen36 does not read. Import a GGUF of the model "
-                                "(coli import <file>.gguf) or convert its original weights (tools/convert_qwen36.py); "
-                                "docs/qwen36.md -- refusing\n", snap, type);
-                exit(1);
+                q36_cfg_die("[cfg] %s: an MLX checkpoint (model_type %s: group-affine weights packed in 32-bit words, "
+                            "the Apple Silicon build), which qwen36 does not read. Import a GGUF of the model "
+                            "(coli import <file>.gguf) or convert its original weights (tools/convert_qwen36.py); "
+                            "docs/qwen36.md -- refusing", snap, type);
             }
             jval *lt = json_get(r, "layer_types");
             for (int i = 0; lt && lt->t == J_ARR && i < lt->len; i++) {
                 const char *k = lt->kids[i]->t == J_STR ? lt->kids[i]->str : "";
                 if (strcmp(k, i % 4 == 3 ? "full_attention" : "linear_attention")) {
-                    fprintf(stderr, "[cfg] %s: no qwen36_meta.json, and config.json's layer_types (model_type %s, layer %d "
-                                    "\"%s\") is not the Qwen3.6 layout the engine would assume. Convert the model with "
-                                    "tools/convert_qwen36.py, or import a GGUF of it (coli import <file>.gguf); "
-                                    "docs/qwen36.md -- refusing\n", snap, type, i, k);
-                    exit(1);
+                    q36_cfg_die("[cfg] %s: no qwen36_meta.json, and config.json's layer_types (model_type %s, layer %d "
+                                "\"%s\") is not the Qwen3.6 layout the engine would assume. Convert the model with "
+                                "tools/convert_qwen36.py, or import a GGUF of it (coli import <file>.gguf); "
+                                "docs/qwen36.md -- refusing", snap, type, i, k);
                 }
             }
         }
     }
+    json_free(r);
     free(buf); free(arena);
-    model_eos_file(snap, "generation_config.json");
+    if (c->menger_q30p) {
+        char gen[2048]; struct stat gen_st;
+        if (snprintf(gen, sizeof(gen), "%s/generation_config.json", snap)
+                < (int)sizeof(gen) &&
+            stat(gen, &gen_st) == 0 &&
+            gen_st.st_size > (long)MENGER_ID_GENCFG_MAX)
+            q36_cfg_die("[menger] %s is %lld bytes, over the %u-byte "
+                        "identity cap -- refusing", gen,
+                    (long long)gen_st.st_size, MENGER_ID_GENCFG_MAX);
+    }
+    model_eos_file(snap, "generation_config.json", c->menger_q30p);
     /* Phase-1 defaults; overridden by qwen36_meta.json in load_meta.
      * Clamped so a missing meta file can never produce a divide-by-zero. */
     c->q_heads = (c->hidden >= 16) ? (c->hidden / 16) : 1;
@@ -2758,7 +3615,7 @@ static void load_cfg(Cfg *c, const char *snap) {
     c->win_layer = c->nope_layer = c->dense_layer = NULL;
     c->muse = 0; c->ehid = c->hidden; c->post_eps = c->logit_scale = c->softcap = 0.f;
     c->mrope_section[0] = 11; c->mrope_section[1] = 11; c->mrope_section[2] = 10;
-    if (c->n_layers <= 0 || c->n_layers > 512) { fprintf(stderr, "load_cfg: n_layers=%d out of range 1..512\n", c->n_layers); exit(1); }
+    if (c->n_layers <= 0 || c->n_layers > 512) q36_cfg_die("load_cfg: n_layers=%d out of range 1..512", c->n_layers);
     c->is_attn = calloc((size_t)c->n_layers, sizeof(uint8_t));
     for (int i = 0; i < c->n_layers; i++) c->is_attn[i] = (i % 4 == 3) ? 1 : 0;
 }
@@ -2781,7 +3638,7 @@ static void load_cfg(Cfg *c, const char *snap) {
  *   moe()      int idx[256], val[256]    -> topk      <= 256
  *   deltanet() float kvl[512], dl[512]   -> dn_vdim   <= 512   (OpenMP region)
  */
-#define CFG_NEED(cond, ...) do { if (!(cond)) {         fprintf(stderr, "[cfg] "); fprintf(stderr, __VA_ARGS__);         fprintf(stderr, " -- refusing\n"); exit(1); } } while (0)
+#define CFG_NEED(cond, ...) do { if (!(cond)) q36_cfg_need_fail(__VA_ARGS__); } while (0)
 
 static void validate_cfg(const Cfg *c, int n_layers_from_config) {
     CFG_NEED(c->n_layers > 0 && c->n_layers <= 512,
@@ -2871,17 +3728,311 @@ static void validate_cfg(const Cfg *c, int n_layers_from_config) {
     }
 }
 
+/* B1.1 pre-guard, run on the RAW meta/config JSON in Menger mode before
+ * load_meta's G macro casts anything: an allowlist of meta keys (any
+ * dialect field this path does not implement -- scoring_func, lfm3,
+ * attn_sinks, sliding_window, dense_inter, vision, no_rope_layers,
+ * mlp_only_layers, or a future one -- refuses by name instead of being
+ * applied or silently ignored), no duplicate keys (json_get takes the
+ * first, so a second value would be invisible), and every numeric field
+ * an exact integer / finite float inside its interval, so 128.9 can
+ * never truncate to expert_gs 128 and a huge q_heads*head_dim is
+ * compared in int64, never overflowed in int. Presence and the pinned
+ * Qwen30 values stay menger_meta_guard's job below. */
+static void menger_check_int(jval *r, const char *where, const char *name,
+                             long long lo, long long hi) {
+    jval *v = json_get(r, name);
+    if (!v) return;
+    CFG_NEED(v->t == J_NUM && isfinite(v->num) && floor(v->num) == v->num &&
+             v->num >= (double)lo && v->num <= (double)hi,
+             "[menger] %s field \"%s\" must be an integer in %lld..%lld "
+             "(no truncation)", where, name, lo, hi);
+}
+static void menger_check_float(jval *r, const char *where, const char *name,
+                               double hi) {
+    jval *v = json_get(r, name);
+    if (!v) return;
+    CFG_NEED(v->t == J_NUM && isfinite(v->num) && v->num > 0.0 &&
+             v->num <= hi,
+             "[menger] %s field \"%s\" must be finite and in (0, %g]",
+             where, name, hi);
+}
+static void menger_config_guard(jval *r) {
+    CFG_NEED(r && r->t == J_OBJ, "[menger] config.json is not a JSON object");
+    menger_check_int(r, "config.json", "hidden_size", 1, 65536);
+    menger_check_int(r, "config.json", "num_hidden_layers", 1, 512);
+    menger_check_int(r, "config.json", "vocab_size", 1, 16777216);
+    menger_check_float(r, "config.json", "rms_norm_eps", 1.0);
+    menger_check_float(r, "config.json", "rope_theta", 1e9);
+}
+static void menger_meta_pre_guard(jval *r) {
+    static const char *allowed[] = {
+        "menger_q30p", "menger_repo", "menger_revision", "hidden",
+        "n_layers", "n_active", "q_heads", "kv_heads", "head_dim",
+        "q_head_dim", "k_head_dim", "v_head_dim", "o_in", "rope_dim",
+        "expert_gs", "expert_down_bits", "expert_down_gs", "num_experts",
+        "topk", "moe_inter", "shared_inter", "n_group", "topk_group",
+        "dn_vheads", "dn_kheads", "dn_kdim", "dn_vdim", "dn_convk",
+        "dn_conv_dim", "partial_rotary_factor", "rope_theta", "rms_eps",
+        "attn_output_gate", "norm_topk_prob", "zero_centered_norms",
+        "has_bias", "has_qk_norm", "layer_types", "vocab_size",
+    };
+    for (int i = 0; i < r->len; i++) {
+        int ok = 0;
+        for (size_t k = 0; k < sizeof allowed / sizeof *allowed; k++)
+            if (!strcmp(r->keys[i], allowed[k])) { ok = 1; break; }
+        CFG_NEED(ok, "[menger] qwen36_meta.json carries unknown/dialect "
+                     "field \"%s\", which the Q30P path does not implement; "
+                     "regenerate with tools/make_qwen30_meta.py",
+                 r->keys[i]);
+        for (int j = 0; j < i; j++)
+            CFG_NEED(strcmp(r->keys[i], r->keys[j]),
+                     "[menger] qwen36_meta.json repeats field \"%s\"",
+                     r->keys[i]);
+    }
+    static const struct { const char *name; long long lo, hi; } ints[] = {
+        {"hidden", 1, 65536}, {"n_layers", 1, 512}, {"n_active", 0, 512},
+        {"q_heads", 1, 4096}, {"kv_heads", 1, 4096},
+        {"head_dim", 1, 4096}, {"q_head_dim", 1, 4096},
+        {"k_head_dim", 1, 4096}, {"v_head_dim", 1, 4096},
+        {"o_in", 1, 2147483647LL}, {"rope_dim", 1, 4096},
+        {"expert_gs", 0, 65536}, {"expert_down_bits", 0, 64},
+        {"expert_down_gs", 0, 65536}, {"num_experts", 0, 1024},
+        {"topk", 0, 256}, {"moe_inter", 1, 1048576},
+        {"shared_inter", 0, 1048576}, {"n_group", 1, 1024},
+        {"topk_group", 1, 1024}, {"dn_vheads", 0, 4096},
+        {"dn_kheads", 0, 4096}, {"dn_kdim", 0, 4096},
+        {"dn_vdim", 0, 4096}, {"dn_convk", 0, 4096},
+        {"dn_conv_dim", 0, 1048576}, {"vocab_size", 1, 16777216},
+    };
+    for (size_t i = 0; i < sizeof ints / sizeof *ints; i++)
+        menger_check_int(r, "qwen36_meta.json", ints[i].name,
+                         ints[i].lo, ints[i].hi);
+    menger_check_float(r, "qwen36_meta.json", "rms_eps", 1.0);
+    menger_check_float(r, "qwen36_meta.json", "rope_theta", 1e9);
+    menger_check_float(r, "qwen36_meta.json", "partial_rotary_factor", 2.0);
+    static const char *bools[] = {
+        "menger_q30p", "attn_output_gate", "norm_topk_prob",
+        "zero_centered_norms", "has_bias", "has_qk_norm",
+    };
+    for (size_t i = 0; i < sizeof bools / sizeof *bools; i++) {
+        jval *v = json_get(r, bools[i]);
+        CFG_NEED(!v || v->t == J_BOOL,
+                 "[menger] qwen36_meta.json field \"%s\" must be boolean",
+                 bools[i]);
+    }
+    for (int i = 0; i < 2; i++) {
+        const char *name = i ? "menger_revision" : "menger_repo";
+        jval *v = json_get(r, name);
+        CFG_NEED(!v || (v->t == J_STR && v->str[0]),
+                 "[menger] qwen36_meta.json field \"%s\" must be a "
+                 "non-empty string", name);
+    }
+    jval *lt = json_get(r, "layer_types");
+    if (lt) {
+        CFG_NEED(lt->t == J_ARR,
+                 "[menger] qwen36_meta.json layer_types must be an array");
+        for (int i = 0; i < lt->len; i++)
+            CFG_NEED(lt->kids[i]->t == J_STR,
+                     "[menger] qwen36_meta.json layer_types[%d] must be "
+                     "a string", i);
+    }
+    /* Head geometry product in int64, before any int cast/multiply:
+     * 100000x100000 (or any product past the o_in the buffers are sized
+     * by) refuses here, cleanly, instead of overflowing int. */
+    jval *qh = json_get(r, "q_heads"), *hd = json_get(r, "head_dim"),
+         *oi = json_get(r, "o_in");
+    if (qh && hd && oi) {
+        int64_t product = (int64_t)qh->num * (int64_t)hd->num;
+        CFG_NEED(product == (int64_t)oi->num && product <= 262144,
+                 "[menger] q_heads*head_dim %lld does not match o_in %lld "
+                 "within 262144", (long long)product, (long long)oi->num);
+    }
+}
+#if defined(COLI_SEGMENT_ADAPTER) || defined(COLI_EDGE_ADAPTER)
+/* Segment/Edge open must not die in load_cfg's exit(1) on a Menger env
+ * mistake, and Edge (embed/lm_head only, no Q30P expert source wired)
+ * refuses a Menger directory outright. Returns 1 with a message when
+ * the open must refuse cleanly; Segment on a valid Menger dir proceeds
+ * (model_init_range sets g_expert_gs, so its expert scales are the
+ * group-128 layout the slot carries). */
+static int menger_adapter_refusal(const char *dir, int edge,
+                                  char *err, size_t err_cap) {
+    const char *me = getenv("COLI_MENGER");
+    if (me && strcmp(me, "0") && strcmp(me, "1")) {
+        snprintf(err, err_cap, "[menger] COLI_MENGER=%s is not exactly "
+                               "0 or 1", me);
+        return 1;
+    }
+    if ((me && !strcmp(me, "0")) || !menger_q30_detect(dir)) return 0;
+    if (menger_q30_bits_parse(getenv("COLI_MENGER_BITS")) < 0) {
+        snprintf(err, err_cap, "[menger] COLI_MENGER_BITS=%s is not one "
+                               "of 0,2,4,6,8", getenv("COLI_MENGER_BITS"));
+        return 1;
+    }
+    if (edge) {
+        snprintf(err, err_cap, "[menger] %s is a Menger Q30P directory; "
+                               "the Edge adapter has no Q30P expert "
+                               "source -- refusing (COLI_MENGER=0 forces "
+                               "the container interpretation)", dir);
+        return 1;
+    }
+    /* B1.4: budget env validated here too, so a Segment open
+     * refuses cleanly instead of dying in load_cfg. */
+    if (menger_env_refusal(err, err_cap)) return 1;
+    return 0;
+}
+#endif
+
+/* B1.1 guard: a Menger Q30P directory must carry a qwen36_meta.json in
+ * which EVERY architecture field is explicit and exact (generated by
+ * tools/make_qwen30_meta.py). Presence is checked separately from value:
+ * several Qwen3.6 defaults (norm_topk=1, has_qk_norm=1, dn_*=0) coincide
+ * with the Qwen3-MoE values, so a value-only check would let a missing
+ * field pass silently -- the exact failure this guard exists to stop.
+ * Attention dims are config-derived but cross-checked (hidden/eps/theta
+ * against config.json, o_in/rope_dim against the head geometry); the
+ * MoE geometry and the norm/gate dialect are pinned. */
+static void menger_meta_guard(Cfg *c, jval *r, int hidden_cfg,
+                              float eps_cfg, float theta_cfg) {
+    static const char *num_fields[] = {
+        "hidden", "n_layers", "n_active", "q_heads", "kv_heads", "head_dim",
+        "q_head_dim", "k_head_dim", "v_head_dim", "o_in", "rope_dim",
+        "expert_gs", "expert_down_bits", "expert_down_gs", "num_experts",
+        "topk", "moe_inter", "shared_inter", "n_group", "topk_group",
+        "dn_vheads", "dn_kheads", "dn_kdim", "dn_vdim", "dn_convk",
+        "dn_conv_dim", "partial_rotary_factor", "rope_theta", "rms_eps",
+    };
+    static const char *bool_fields[] = {
+        "menger_q30p", "attn_output_gate", "norm_topk_prob",
+        "zero_centered_norms", "has_bias", "has_qk_norm",
+    };
+    for (size_t i = 0; i < sizeof num_fields / sizeof *num_fields; i++) {
+        jval *v = json_get(r, num_fields[i]);
+        CFG_NEED(v && v->t == J_NUM,
+                 "[menger] qwen36_meta.json lacks explicit numeric field "
+                 "\"%s\"; regenerate with tools/make_qwen30_meta.py",
+                 num_fields[i]);
+    }
+    for (size_t i = 0; i < sizeof bool_fields / sizeof *bool_fields; i++) {
+        jval *v = json_get(r, bool_fields[i]);
+        CFG_NEED(v && v->t == J_BOOL,
+                 "[menger] qwen36_meta.json lacks explicit boolean field "
+                 "\"%s\"; regenerate with tools/make_qwen30_meta.py",
+                 bool_fields[i]);
+    }
+    jval *marker = json_get(r, "menger_q30p");
+    CFG_NEED(marker->boolean, "[menger] qwen36_meta.json menger_q30p is not true");
+    /* B1.3: the meta must name the model it was generated from;
+     * model_init_range compares these against the manifest on disk,
+     * so a swapped manifest/packages under a stale meta refuses
+     * instead of running a mixed model. */
+    {
+        jval *repo = json_get(r, "menger_repo");
+        jval *rev = json_get(r, "menger_revision");
+        CFG_NEED(repo && repo->t == J_STR &&
+                 menger_id_name_valid(repo->str, sizeof c->menger_repo),
+                 "[menger] qwen36_meta.json lacks a plain menger_repo; "
+                 "regenerate with tools/make_qwen30_meta.py");
+        CFG_NEED(rev && rev->t == J_STR &&
+                 menger_id_name_valid(rev->str, sizeof c->menger_revision),
+                 "[menger] qwen36_meta.json lacks a plain "
+                 "menger_revision; regenerate with "
+                 "tools/make_qwen30_meta.py");
+        strcpy(c->menger_repo, repo->str);
+        strcpy(c->menger_revision, rev->str);
+    }
+    jval *lt = json_get(r, "layer_types");
+    CFG_NEED(lt && lt->t == J_ARR && lt->len == 48,
+             "[menger] layer_types must list all 48 layers explicitly");
+    for (int i = 0; i < 48; i++)
+        CFG_NEED(lt->kids[i]->t == J_STR &&
+                 !strcmp(lt->kids[i]->str, "full_attention") && c->is_attn[i],
+                 "[menger] layer %d is not explicit full_attention", i);
+    CFG_NEED(c->hidden == hidden_cfg && c->hidden % 128 == 0,
+             "[menger] hidden %d != config.json %d or not a multiple of "
+             "the expert group 128", c->hidden, hidden_cfg);
+    CFG_NEED(c->n_layers == 48 && c->n_active == 48,
+             "[menger] n_layers/n_active %d/%d, Qwen3-30B-A3B is 48/48",
+             c->n_layers, c->n_active);
+    CFG_NEED(c->q_head_dim == c->head_dim && c->k_head_dim == c->head_dim &&
+             c->v_head_dim == c->head_dim && c->rope_dim == c->head_dim &&
+             (int64_t)c->o_in == (int64_t)c->q_heads * c->head_dim,
+             "[menger] head geometry q/k/v/rope %d/%d/%d/%d o_in %d does "
+             "not match head_dim %d x q_heads %d (attn gate doubling?)",
+             c->q_head_dim, c->k_head_dim, c->v_head_dim, c->rope_dim,
+             c->o_in, c->head_dim, c->q_heads);
+    CFG_NEED(c->expert_gs == 128 && c->expert_down_bits == 0 &&
+             c->expert_down_gs == 0,
+             "[menger] expert_gs %d down_bits %d down_gs %d, Q30P is "
+             "128/0/0", c->expert_gs, c->expert_down_bits, c->expert_down_gs);
+    CFG_NEED(c->n_experts == 128 && c->topk == 8 && c->inter == 768 &&
+             c->shared_inter == 0 && c->n_group == 1 && c->topk_group == 1,
+             "[menger] experts/topk/inter/shared %d/%d/%d/%d, "
+             "Qwen3-30B-A3B is 128/8/768/0",
+             c->n_experts, c->topk, c->inter, c->shared_inter);
+    CFG_NEED(!c->dn_vheads && !c->dn_kheads && !c->dn_kdim && !c->dn_vdim &&
+             !c->dn_convk && !c->dn_conv_dim,
+             "[menger] DeltaNet dims present in a full-attention model");
+    CFG_NEED(!c->attn_output_gate && !c->zero_centered_norms &&
+             c->norm_topk && c->has_qk_norm && !c->has_bias,
+             "[menger] dialect gate/zero_centered/norm_topk/qk_norm/bias "
+             "%d/%d/%d/%d/%d, Qwen3-MoE is 0/0/1/1/0",
+             c->attn_output_gate, c->zero_centered_norms, c->norm_topk,
+             c->has_qk_norm, c->has_bias);
+    CFG_NEED(c->partial_rotary_factor > 0.999999f &&
+             c->partial_rotary_factor < 1.000001f,
+             "[menger] partial_rotary_factor %g, Qwen3-MoE is 1.0",
+             (double)c->partial_rotary_factor);
+    CFG_NEED(c->eps == eps_cfg && c->theta == theta_cfg,
+             "[menger] rms_eps/rope_theta in meta disagree with config.json");
+    fprintf(stderr, "[menger] Q30P explicit meta verified: 48 "
+                    "full_attention, 128 experts topk 8, inter 768, "
+                    "expert_gs 128, fixed level q%d "
+                    "(COLI_MENGER_BITS)\n", c->menger_bits);
+}
+
 static void load_meta(Cfg *c, const char *snap) {
     /* is_attn was sized by load_cfg from config.json and is NOT resized here, so
      * every write below is bounded by this count, not by whatever the meta says. */
     const int is_attn_len = c->n_layers;
+    const int hidden_cfg = c->hidden;
+    const float eps_cfg = c->eps, theta_cfg = c->theta;
     char path[2048]; snprintf(path, sizeof(path), "%s/qwen36_meta.json", snap);
-    FILE *f = fopen(path, "rb"); if (!f) { fprintf(stderr, "[meta] %s not found; using i%%4==3 + defaults\n", path); return; }
+    if (c->menger_q30p) {
+        struct stat meta_st;
+        if (stat(path, &meta_st) == 0 && !S_ISREG(meta_st.st_mode))
+            q36_cfg_die("[menger] %s is not a regular file -- refusing", path);
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        /* Menger: never fall back to the Qwen3.6/DeltaNet defaults. */
+        CFG_NEED(!c->menger_q30p,
+                 "[menger] %s not found; generate it with "
+                 "tools/make_qwen30_meta.py %s", path, snap);
+        fprintf(stderr, "[meta] %s not found; using i%%4==3 + defaults\n", path); return;
+    }
     fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
-    char *buf = malloc((size_t)n+1); if(!buf){fclose(f);return;}
-    if(fread(buf,1,(size_t)n,f)!=(size_t)n){ free(buf); fclose(f); return; } buf[n]=0; fclose(f);
-    char *arena=NULL; jval *r = json_parse(buf, &arena);
+    if (c->menger_q30p && (n <= 0 || n > (long)MENGER_ID_META_MAX)) {
+        fclose(f);
+        CFG_NEED(0, "[menger] %s is %ld bytes, over the %u-byte identity "
+                    "cap", path, n, MENGER_ID_META_MAX);
+    }
+    char *buf = malloc((size_t)n+1);
+    if(!buf){ fclose(f); CFG_NEED(!c->menger_q30p, "[menger] OOM reading %s", path); return; }
+    if(fread(buf,1,(size_t)n,f)!=(size_t)n){ free(buf); fclose(f);
+        CFG_NEED(!c->menger_q30p, "[menger] short read of %s", path); return; }
+    buf[n]=0; fclose(f);
+    /* Menger: budgeted checked parse before the identity gate, as
+     * config.json in load_cfg; a budget/malformed failure lands in
+     * the else below and refuses by name. */
+    char *arena=NULL;
+    jval *r = c->menger_q30p
+        ? json_parse_checked_budget(buf, MENGER_ID_META_NODES,
+                                    MENGER_ID_META_STR, MENGER_ID_META_DEPTH)
+        : json_parse(buf, &arena);
     if (r && r->t == J_OBJ) {
+        if (c->menger_q30p) menger_meta_pre_guard(r);
         jval *v;
         #define G(name,field) if((v=json_get(r,name))&&v->t==J_NUM) c->field=(int)v->num
         G("hidden", hidden); G("n_layers", n_layers); G("n_active", n_active);
@@ -2976,7 +4127,7 @@ static void load_meta(Cfg *c, const char *snap) {
                 jval *a = json_get(r, keys[k]);
                 if (!a || a->t != J_ARR || a->len == 0) continue;
                 *into[k] = calloc((size_t)is_attn_len, 1);
-                if (!*into[k]) { fprintf(stderr, "OOM %s\n", keys[k]); exit(1); }
+                if (!*into[k]) q36_cfg_die("OOM %s", keys[k]);
                 for (int j = 0; j < a->len; j++) {
                     CFG_NEED(a->kids[j]->t == J_NUM && a->kids[j]->num >= 0 && a->kids[j]->num < is_attn_len,
                              "%s: entry %d is not a layer index below %d", keys[k], j, is_attn_len);
@@ -2988,7 +4139,14 @@ static void load_meta(Cfg *c, const char *snap) {
         CFG_NEED(!c->lfm3 || (c->rot_full >= 0 && c->rot_full <= c->head_dim / 2 && c->theta_swa > 0.f),
                  "lfm3: rot_full %d (0..%d) and rope_theta_swa %g", c->rot_full, c->head_dim / 2, c->theta_swa);
         CFG_NEED(!c->dense_layer || c->dense_inter > 0, "mlp_only_layers need dense_inter > 0 (got %d)", c->dense_inter);
+        if (c->menger_q30p)
+            menger_meta_guard(c, r, hidden_cfg, eps_cfg, theta_cfg);
+    } else {
+        CFG_NEED(!c->menger_q30p,
+                 "[menger] %s is not a JSON object; regenerate with "
+                 "tools/make_qwen30_meta.py", path);
     }
+    json_free(r);
     free(buf); free(arena);
     fprintf(stderr, "[meta] loaded: q_heads=%d kv_heads=%d head_dim=%d q_head_dim=%d k_head_dim=%d v_head_dim=%d "
            "o_in=%d rotary_dim=%d n_experts=%d topk=%d inter=%d shared_inter=%d n_group=%d topk_group=%d "
@@ -3000,6 +4158,40 @@ static void load_meta(Cfg *c, const char *snap) {
         fprintf(stderr, "[meta] DeltaNet: vheads=%d kheads=%d kdim=%d vdim=%d convk=%d conv_dim=%d\n",
                c->dn_vheads, c->dn_kheads, c->dn_kdim, c->dn_vdim, c->dn_convk, c->dn_conv_dim);
 }
+
+#if defined(COLI_SEGMENT_ADAPTER) || defined(COLI_EDGE_ADAPTER)
+/* Preliminary config/meta load for the adapter opens, with corrupt
+ * config.json / qwen36_meta.json (or a validate_cfg refusal) as an
+ * error return instead of exit(1) in the host process: arms the
+ * q36_cfg_die jump (see its comment) around exactly the three calls
+ * whose refusals route through it. model_init_range re-runs the
+ * same load unguarded afterwards; on an unchanged directory it
+ * cannot refuse where this passed (the directory is immutable
+ * while serving — the identity TOCTOU boundary), and refusals
+ * deeper in model_init_range (weights, ranges) remain exit(1),
+ * which is the documented adapter boundary. On failure the caller
+ * frees c->is_attn/win_layer/nope_layer/dense_layer; the eos list
+ * load_cfg may have extended is rolled back here. */
+static int q36_cfg_load_guarded(Cfg *c, const char *dir,
+                                int *layers_from_config,
+                                char *err, size_t err_cap) {
+    jmp_buf jb;
+    int eos_before = g_n_model_eos;
+    g_cfg_jmp = &jb;
+    if (setjmp(jb)) {
+        g_cfg_jmp = NULL;
+        g_n_model_eos = eos_before;
+        if (err && err_cap) snprintf(err, err_cap, "%s", g_cfg_err);
+        return -1;
+    }
+    load_cfg(c, dir);
+    *layers_from_config = c->n_layers;
+    load_meta(c, dir);
+    validate_cfg(c, *layers_from_config);
+    g_cfg_jmp = NULL;
+    return 0;
+}
+#endif
 
 /* Multimodal Qwen3.5/3.6 checkpoints (a Swiftlet qpack container's
  * model.safetensors included) store the text stack under a `language_model.`
@@ -3456,9 +4648,31 @@ static uint64_t qwen_dense_fingerprint(shards *S, const QdfSpec *s, int n) {
  * place or upload the matrices their own way), outside the adapters. A file beside
  * the model that does not match it is set aside with the reason, and the matrices
  * are converted as without it; one named by QWEN_DENSE_CACHE stops the start. */
-static void qwen_dense_file_open(Model *m, const char *snap, int full) {
+static int qwen_dense_file_open(Model *m, const char *snap, int full) {
     const char *path = getenv("QWEN_DENSE_CACHE");
     if (path && !*path) path = NULL;   /* empty: unset */
+    /* B1.3: canonical.qc is checked against a SAMPLE fingerprint
+     * (first/last 128 bytes per matrix), not the Menger cache
+     * identity; a revision change confined to a matrix middle would
+     * hit stale dense weights. In Menger mode the dense matrices are
+     * converted from the hashed nonexpert instead: a named cache
+     * refuses, a beside file is ignored loudly. */
+    if (m->c.menger_q30p) {
+        if (path) {
+            fprintf(stderr, "[menger] QWEN_DENSE_CACHE is not keyed by "
+                    "the cache identity %s -- refusing\n",
+                    m->menger_identity_hex);
+            return -1;
+        }
+        char beside_qc[1100]; struct stat qc_st;
+        if (snprintf(beside_qc, sizeof beside_qc, "%s/canonical.qc",
+                     snap) < (int)sizeof beside_qc &&
+            stat(beside_qc, &qc_st) == 0)
+            fprintf(stderr, "[menger] ignoring %s: not keyed by the "
+                    "cache identity; converting dense matrices from "
+                    "the hashed nonexpert.safetensors\n", beside_qc);
+        return 0;
+    }
     char beside[1100]; struct stat st;
     int usable = full && dense_i8_on() && dense_bits() == 8 && !getenv("COLI_KEEP_F32") && !q36_waligned();
 #ifdef COLI_CUDA
@@ -3469,12 +4683,12 @@ static void qwen_dense_file_open(Model *m, const char *snap, int full) {
 #endif
     if (!usable) {
         if (path) { fprintf(stderr, "[qwen-dense] QWEN_DENSE_CACHE needs the whole model in INT8 (COLI_DENSE_BITS=8, not COLI_DENSE_I8=0), without COLI_KEEP_F32, COLI_CUDA=1, COLI_VULKAN=1 or an adapter\n"); exit(1); }
-        return;
+        return 0;
     }
     int named = path != NULL;
     if (!path) {
         snprintf(beside, sizeof beside, "%s/canonical.qc", snap);
-        if (stat(beside, &st)) return;
+        if (stat(beside, &st)) return 0;
         path = beside;
     }
     QwenDenseList l; char error[1300]; double started = now_s();
@@ -3485,11 +4699,12 @@ static void qwen_dense_file_open(Model *m, const char *snap, int full) {
         qwen_dense_list_free(&l);
         if (named) { fprintf(stderr, "[qwen-dense] %s\n", error); exit(1); }
         fprintf(stderr, "[qwen-dense] %s; converting the matrices at start instead\n", error);
-        return;
+        return 0;
     }
     fprintf(stderr, "[qwen-dense] %s: %d INT8 matrices (%zu bytes) checked in %.3f s, read instead of converted\n",
             path, l.count, m->dense_file.bytes, now_s() - started);
     qwen_dense_list_free(&l);
+    return 0;
 }
 /* A matrix canonical.qc holds: its rows and scales copied out of the file.
  * The CPU reads every dense matrix at every token, so they live in ordinary
@@ -4792,7 +6007,10 @@ static int qwen_graph_eligible(Model *m) {
     const Cfg *c = &m->c;
     const char *qpack = getenv("QWEN36_QPACK"), *why = NULL;
     char text[200], gguf[300];
-    if (!g_gguf && (!dense_i8_on() || dense_bits() != 8))
+    if (c->menger_q30p)
+        why = "a Menger Q30P directory (bitplane experts, gs=128 int8 slots; "
+              "the graph reads packed INT4 gs=64 container experts)";
+    else if (!g_gguf && (!dense_i8_on() || dense_bits() != 8))
         why = "the dense weights are not INT8 (COLI_DENSE_I8=0 or COLI_DENSE_BITS)";
     else if (!g_gguf && getenv("COLI_KEEP_F32")) why = "COLI_KEEP_F32 keeps the f32 dense weights";
     else if (qpack && *qpack) why = "a qpack container (QWEN36_QPACK)";
@@ -4836,9 +6054,17 @@ static int qwen_graph_eligible(Model *m) {
     return !why;
 }
 #endif
-static void model_init_range(Model *m, const char *snap, int cap, int bits,
-                             int layer_begin, int layer_end,
-                             int load_boundaries, int allocate_state) {
+/* Returns 0 on success. A Menger identity/env refusal returns -1 with
+ * the message in menger_err instead of exit(1): the Segment adapter's
+ * host must survive a corrupt Menger directory, while model_init
+ * (main) turns the same refusal into the historical exit. Every other
+ * load failure keeps its existing exit path. On -1 the Model is
+ * partially built (c.is_attn, menger_dir, and past st_init also S and
+ * active_of); the caller frees those, nothing else was allocated. */
+static int model_init_range(Model *m, const char *snap, int cap, int bits,
+                            int layer_begin, int layer_end,
+                            int load_boundaries, int allocate_state,
+                            char *menger_err, size_t menger_err_cap) {
     memset(m, 0, sizeof(*m));
     m->quant_bits = bits;
     if (g_gguf) {
@@ -4850,7 +6076,140 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
         load_meta(&m->c, snap);
         if (g_mmproj_open && !m->c.lfm3 && !q36_mmproj_qwen(&m->c)) m->c.vis_depth = 0;   /* Q36_MMPROJ */
         validate_cfg(&m->c, n_layers_from_config);
+        if (m->c.menger_q30p) {
+            /* Env caches keyed by sample fingerprints, not by the
+             * cache identity, refuse before the expensive package
+             * verification: a named canonical.qc (QWEN_DENSE_CACHE)
+             * or experts.qc (QWEN36_EXPERTS_QC) could serve another
+             * revision's bytes under this identity. Beside files are
+             * ignored loudly (canonical.qc in qwen_dense_file_open,
+             * experts.qc here). QWEN36_EXPERTS_QC=0/empty is the
+             * documented "read the checkpoint" setting, not a cache. */
+            const char *dense_cache = getenv("QWEN_DENSE_CACHE");
+            const char *experts_qc = getenv("QWEN36_EXPERTS_QC");
+            if (dense_cache && *dense_cache) {
+                if (menger_err && menger_err_cap)
+                    snprintf(menger_err, menger_err_cap,
+                             "[menger] QWEN_DENSE_CACHE=%s is not keyed by "
+                             "the cache identity -- refusing", dense_cache);
+                return -1;
+            }
+            if (experts_qc && *experts_qc && strcmp(experts_qc, "0")) {
+                if (menger_err && menger_err_cap)
+                    snprintf(menger_err, menger_err_cap,
+                             "[menger] QWEN36_EXPERTS_QC=%s is not keyed by "
+                             "the cache identity -- refusing (unset it or "
+                             "set 0)", experts_qc);
+                return -1;
+            }
+            {
+                char beside_qc[1100]; struct stat qc_st;
+                if (snprintf(beside_qc, sizeof beside_qc,
+                             "%s/experts.qc", snap) < (int)sizeof beside_qc &&
+                    stat(beside_qc, &qc_st) == 0)
+                    fprintf(stderr, "[menger] ignoring %s: not keyed by "
+                            "the cache identity; experts come from the "
+                            "Q30P packages\n", beside_qc);
+            }
+            m->menger_dir = strdup(snap);
+            if (!m->menger_dir) { fprintf(stderr, "OOM menger_dir\n"); exit(1); }
+            /* B1.3 cache identity, before st_init reads a single
+             * weight: manifest repo+revision+format version and the
+             * SHA-256 of manifest/nonexpert/config/meta/
+             * generation_config/tokenizer/tokenizer_config/
+             * chat_template, strict manifest +
+             * safetensors-header validation, the exact
+             * layers x experts entry set, and open-time verification
+             * of EVERY package's bytes+SHA-256 against the manifest
+             * (parallel, streaming; see menger_q30_identity.h for
+             * the TOCTOU boundary after open). The digest stamps
+             * every expert slot (cache_publish) and slot_indexed
+             * misses on any other stamp, so an old model's resident
+             * experts can never answer for a new revision. A
+             * manifest naming a different repo/revision than the
+             * meta, or a group other than the slot geometry,
+             * refuses the open. */
+            MengerQ30Identity id;
+            char id_err[512];
+            double id_t0 = now_s();
+            if (menger_q30_identity_compute(snap, m->c.n_layers,
+                                            m->c.n_experts, &id, id_err,
+                                            sizeof id_err) != 0) {
+                if (menger_err && menger_err_cap)
+                    snprintf(menger_err, menger_err_cap,
+                             "[menger] cache identity: %s", id_err);
+                return -1;
+            }
+            if (strcmp(id.repo, m->c.menger_repo) != 0 ||
+                strcmp(id.revision, m->c.menger_revision) != 0) {
+                if (menger_err && menger_err_cap)
+                    snprintf(menger_err, menger_err_cap,
+                             "[menger] manifest is %s@%s but "
+                             "qwen36_meta.json was generated for %s@%s -- "
+                             "stale meta or swapped model (regenerate "
+                             "with tools/make_qwen30_meta.py)",
+                             id.repo, id.revision, m->c.menger_repo,
+                             m->c.menger_revision);
+                return -1;
+            }
+            if (id.group != m->c.expert_gs) {
+                if (menger_err && menger_err_cap)
+                    snprintf(menger_err, menger_err_cap,
+                             "[menger] manifest group %d, slot geometry "
+                             "is group %d", id.group, m->c.expert_gs);
+                return -1;
+            }
+            memcpy(m->menger_identity, id.digest,
+                   sizeof m->menger_identity);
+            strcpy(m->menger_identity_hex, id.hex);
+            {
+                char ne_hex[65], cfg_hex[65], meta_hex[65], tok_hex[65];
+                char gen_hex[65], tokcfg_hex[65], chattpl_hex[65];
+                menger_id_hex(id.nonexpert_sha256, ne_hex);
+                menger_id_hex(id.config_sha256, cfg_hex);
+                menger_id_hex(id.meta_sha256, meta_hex);
+                menger_id_hex(id.tokenizer_sha256, tok_hex);
+                if (id.has_generation_config)
+                    menger_id_hex(id.generation_config_sha256, gen_hex);
+                else
+                    snprintf(gen_hex, sizeof gen_hex, "absent");
+                if (id.has_tokenizer_config)
+                    menger_id_hex(id.tokenizer_config_sha256, tokcfg_hex);
+                else
+                    snprintf(tokcfg_hex, sizeof tokcfg_hex, "absent");
+                if (id.has_chat_template)
+                    menger_id_hex(id.chat_template_sha256, chattpl_hex);
+                else
+                    snprintf(chattpl_hex, sizeof chattpl_hex, "absent");
+                fprintf(stderr, "[menger] cache identity sha256=%s "
+                        "repo=%s revision=%s format_version=%d "
+                        "nonexpert_sha256=%s config_sha256=%s "
+                        "meta_sha256=%s generation_config_sha256=%s "
+                        "tokenizer_sha256=%s tokenizer_config_sha256=%s "
+                        "chat_template_sha256=%s (%d entries, %d tensors, "
+                        "%.2f s)\n", id.hex, id.repo, id.revision,
+                        id.format_version, ne_hex, cfg_hex, meta_hex,
+                        gen_hex, tok_hex, tokcfg_hex, chattpl_hex,
+                        id.n_entries, id.n_tensors, now_s() - id_t0);
+                fprintf(stderr, "[menger] verified %d expert packages, "
+                        "%llu bytes in %.3f s (%d threads, %.1f MiB/s) "
+                        "against manifest package_bytes/package_sha256\n",
+                        id.packages_verified,
+                        (unsigned long long)id.package_bytes_total,
+                        id.verify_seconds, id.verify_threads,
+                        id.verify_seconds > 0
+                            ? (double)id.package_bytes_total /
+                                  id.verify_seconds / 1048576.0
+                            : 0.0);
+            }
+        }
     }
+    /* The expert scale layout is a property of the model just loaded, set
+     * here -- not only in main() -- so the Segment adapter, which enters
+     * through model_init_range and never reaches main, computes Q30P
+     * slots with their group-128 scales instead of silently reading them
+     * as per-row. main() re-assigns the same value and prints it. */
+    g_expert_gs = m->c.expert_gs;
     /* load_cfg and validate_cfg both guard n_layers, but the compiler can't see
      * across function boundaries, so re-assert here to silence -Walloc-size-larger-than. */
     if (m->c.n_layers <= 0) { fprintf(stderr, "model_init: n_layers=%d invalid\n", m->c.n_layers); exit(1); }
@@ -4888,7 +6247,15 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
         m->metal_graph = 0;
     }
 #endif
-    qwen_dense_file_open(m, snap, full_model);
+    if (qwen_dense_file_open(m, snap, full_model) != 0) {
+        /* Menger + named canonical.qc: refusal, not exit, so the
+         * Segment host survives; model_init turns it into exit(1). */
+        if (menger_err && menger_err_cap)
+            snprintf(menger_err, menger_err_cap,
+                     "[menger] QWEN_DENSE_CACHE is not keyed by the cache "
+                     "identity %s", m->menger_identity_hex);
+        return -1;
+    }
     /* Quantize during load only for the full-model path (main()'s static Model,
      * load_boundaries=1): the Segment/Edge adapters build partial or auxiliary
      * models straight off this same loop and never ran the old post-hoc
@@ -5087,7 +6454,159 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
     /* The CPU engine copied every matrix the file held: closed before the RAM
      * sizes the cache. The Metal graph reads it in place and keeps it. */
     if (!QWEN_GRAPH(m)) qdf_close(&m->dense_file);
-    if (cap <= 0 && c->n_experts <= 0) {
+    if (c->menger_q30p && c->n_experts > 0) {
+        /* B1.4: the expert cache and the KV budget draw on ONE
+         * MemAvailable. Sizing the cache from 88% of available
+         * while the KV budget separately claimed available-minus-
+         * reserve double-counted the same bytes; here the priced
+         * epoch is opened first, every conversation's KV state and
+         * the explicit reserve come off the top, and the cache
+         * (auto or explicit cap alike) lives in what remains.
+         * RAM_GB may only lower that room. An auto cap also
+         * reserves the Model's own KV state now, locking the epoch
+         * before expert slots fill the room it left; an explicit
+         * cap keeps the serve path's per-request KV refusal. The
+         * floor is one slot/layer for both: a room below it
+         * refuses cleanly here, never floors the cap to 1 and
+         * over-commits the bytes the room said it does not hold. */
+        const int rows = qwen36_max_ctx();
+        const int n_active = layer_end - layer_begin;
+        uint64_t state_scratch = menger_kv_state_bytes_range(
+            m, rows, 1, layer_begin, layer_end);
+        uint64_t state_plain = menger_kv_state_bytes_range(
+            m, rows, 0, layer_begin, layer_end);
+        int convs = 1;
+        if (full_model && getenv("SERVE") && getenv("SERVE")[0] == '1') {
+            const char *ks = getenv("KV_SLOTS");
+            if (ks && *ks) {
+                char *end = NULL; long v = strtol(ks, &end, 10);
+                if (end != ks && !*end && v >= 1 && v <= 16)
+                    convs = (int)v;
+            }
+        }
+        uint64_t kv_total = 0, extra_kv = 0;
+        int priced = state_scratch && state_plain &&
+            !menger_checked_mul(state_plain, (uint64_t)(convs - 1),
+                                &extra_kv) &&
+            !menger_checked_add(state_scratch, extra_kv, &kv_total);
+        uint64_t avail = 0, reserve = 0, reserved = 0;
+        char budget_err[512];
+        if (!priced ||
+            menger_budget_snapshot(&avail, &reserve, &reserved,
+                                   budget_err, sizeof budget_err)) {
+            if (menger_err && menger_err_cap)
+                snprintf(menger_err, menger_err_cap, "%s",
+                         priced ? budget_err
+                                : "[menger] KV geometry does not "
+                                  "price -- refusing");
+            return 1;
+        }
+        uint64_t held_elsewhere;
+        if (menger_checked_add(kv_total, reserved, &held_elsewhere))
+            held_elsewhere = UINT64_MAX;
+        uint64_t ram_cap = 0;
+        const char *ram_env = getenv("RAM_GB");
+        if (ram_env && *ram_env) {
+            char *end = NULL; errno = 0;
+            double gb = strtod(ram_env, &end);
+            if (errno || end == ram_env || *end || !isfinite(gb) ||
+                gb < 0.0) {
+                if (menger_err && menger_err_cap)
+                    snprintf(menger_err, menger_err_cap,
+                             "[menger] RAM_GB=%s is not a "
+                             "non-negative number -- refusing", ram_env);
+                return 1;
+            }
+            ram_cap = (uint64_t)(gb * 1e9);
+        }
+        double resident = rss_gb();
+        uint64_t room = menger_expert_room(
+            avail, reserve, held_elsewhere, ram_cap,
+            (uint64_t)(resident * 1073741824.0));
+        /* Exact slot bytes: slot_ensure_allocated's Menger layout
+         * is the int8 block (xf/int4 tiers are guarded off), NOT
+         * the int4 form -- see menger_slot_ram_bytes. Pricing the
+         * packed form here underpriced every slot ~1.94x. */
+        uint64_t slot_bytes = menger_slot_ram_bytes(
+            q36_eh(c), c->inter, c->expert_gs, c->expert_down_bits,
+            c->expert_down_gs);
+        priced = slot_bytes > 0;
+        uint64_t per_layer = 0;
+        priced = priced &&
+            !menger_checked_mul(slot_bytes, (uint64_t)n_active,
+                                &per_layer) && per_layer > 0;
+        if (!priced) {
+            if (menger_err && menger_err_cap)
+                snprintf(menger_err, menger_err_cap,
+                         "[menger] expert slot geometry does not "
+                         "price -- refusing");
+            return 1;
+        }
+        uint64_t room_cap = room / per_layer;
+        if (room_cap < 1) {
+            /* The floor is a refusal, for an explicit cap exactly
+             * as for auto: one slot/layer the room does not hold
+             * is an over-commit the budget exists to prevent, not
+             * a clamp target. Nothing is allocated, no KV state
+             * reserved, and serve never reaches READY. */
+            if (menger_err && menger_err_cap)
+                snprintf(menger_err, menger_err_cap,
+                         "[menger] expert cache room %llu bytes "
+                         "holds no slot/layer beside KV %llu + "
+                         "reserve %llu of MemAvailable %llu "
+                         "(%s cap %d; 1 slot/layer needs %llu "
+                         "bytes) -- refusing before allocating",
+                         (unsigned long long)room,
+                         (unsigned long long)kv_total,
+                         (unsigned long long)reserve,
+                         (unsigned long long)avail,
+                         cap > 0 ? "explicit" : "auto", cap,
+                         (unsigned long long)per_layer);
+            return 1;
+        }
+        if (cap <= 0) {
+            cap = room_cap > (uint64_t)c->n_experts
+                      ? c->n_experts : (int)room_cap;
+            if (full_model) {
+                if (menger_kv_reserve(state_scratch, budget_err,
+                                      sizeof budget_err)) {
+                    if (menger_err && menger_err_cap)
+                        snprintf(menger_err, menger_err_cap, "%s",
+                                 budget_err);
+                    return 1;
+                }
+                m->menger_kv_bytes = state_scratch;
+            }
+        } else if ((uint64_t)cap > room_cap) {
+            int clamped = (int)room_cap;   /* >= 1: refused above */
+            fprintf(stderr, "[menger] expert cache cap %d clamped "
+                    "to %d slots/layer: room %llu bytes beside KV "
+                    "%llu + reserve %llu of MemAvailable %llu "
+                    "(RAM_GB may only lower it)\n",
+                    cap, clamped, (unsigned long long)room,
+                    (unsigned long long)kv_total,
+                    (unsigned long long)reserve,
+                    (unsigned long long)avail);
+            cap = clamped;
+        }
+        /* B2.3: the same room is the resident-prefix byte budget:
+         * RAM is capped by slot count (slot_bytes each, above) and
+         * resident prefix bytes are capped by the room itself,
+         * enforced in expert_fetch_bits. Both come from this one
+         * MemAvailable epoch -- no second, hardcoded budget. */
+        m->menger_cache_byte_cap = room;
+        fprintf(stderr, "[menger] expert cache: %d slots/layer of "
+                "%d experts (%llu bytes/slot, room %llu beside KV "
+                "%llu for %d conversation(s) + reserve %llu of "
+                "MemAvailable %llu; resident byte cap %llu)\n",
+                cap, c->n_experts, (unsigned long long)slot_bytes,
+                (unsigned long long)room,
+                (unsigned long long)kv_total, convs,
+                (unsigned long long)reserve,
+                (unsigned long long)avail,
+                (unsigned long long)m->menger_cache_byte_cap);
+    } else if (cap <= 0 && c->n_experts <= 0) {
+
         /* Dense checkpoint (#1757): nothing is ever routed, so the per-layer
          * expert cache is never touched by moe()/expert_get(). Sizing it
          * from RAM would be meaningless -- n_experts==0 has nothing to clamp
@@ -5130,6 +6649,7 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
         m->cache[i].slot_by_expert = malloc((size_t)c->n_experts * sizeof(int));
         if (!m->cache[i].slot_by_expert) { fprintf(stderr,"OOM expert cache index\n"); exit(1); }
         for (int e = 0; e < c->n_experts; e++) m->cache[i].slot_by_expert[e] = -1;
+        for (int e = 0; e < cap; e++) m->cache[i].slots[e].menger_bits = -1;
     }
     /* per-layer DeltaNet recurrent + conv state (only for linear_attention layers) */
     m->DN_rec = calloc((size_t)c->n_layers, sizeof(float*));
@@ -5161,6 +6681,8 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
     if (cl < 0.1f) cl = 0.1f; if (cl > 1.0f) cl = 1.0f;
     m->pilot_conf_limit = cl;
     m->dense_load_s = now_s() - t0;
+    if (c->menger_q30p) { g_menger_live_models++; menger_mode_refresh(); }
+    return 0;
 }
 
 #ifdef QWEN36_METAL_GRAPH
@@ -5318,7 +6840,12 @@ static void qwen36_graph_mtp_expert(Model *m, int eid, Slot *s) {
 #endif
 
 static void model_init(Model *m, const char *snap, int cap, int bits) {
-    model_init_range(m, snap, cap, bits, 0, 0, 1, 1);
+    char menger_err[1024];
+    if (model_init_range(m, snap, cap, bits, 0, 0, 1, 1,
+                         menger_err, sizeof menger_err) != 0) {
+        fprintf(stderr, "%s -- refusing\n", menger_err);
+        exit(1);
+    }
 #ifdef QWEN36_METAL_GRAPH
     if (m->metal_graph) {
         double built = now_s();
@@ -5363,7 +6890,14 @@ static int64_t scale_count_d (const Cfg *c){ int gs = down_gs_of(c); return gs ?
 static int qwen36_cap_for_ram(double resident_gb, double avail_gb, double ram_gb_override,
                                int hidden, int inter, int n_experts, int n_active_layers,
                                int is_int4, double *slot_gb_out, double *budget_gb_out) {
-    double budget = ram_gb_override > 0.0 ? ram_gb_override : resident_gb + avail_gb * 0.88;
+    /* RAM_GB is a budget the operator states, not memory the
+     * machine gains: it may only lower the cache below what
+     * MemAvailable allows, never widen it past resident + 88% of
+     * available (a RAM_GB above the box used to size a cache the
+     * box cannot hold). */
+    double budget = resident_gb + avail_gb * 0.88;
+    if (ram_gb_override > 0.0 && ram_gb_override < budget)
+        budget = ram_gb_override;
     if (budget_gb_out) *budget_gb_out = budget;
     double room = budget - resident_gb;
     double per_expert = (double)hidden * inter * (is_int4 ? 1.5 : 3.0);
@@ -5380,6 +6914,7 @@ static int qwen36_cap_for_ram(double resident_gb, double avail_gb, double ram_gb
 static void slot_free_i4(Slot *s) { free(s->g4); s->g4 = s->u4 = s->d4 = NULL; }
 static void slot_ensure_allocated(Model *m, Slot *s) {
     if (s->g || s->pw || s->gqe) return;
+    s->menger_bits = -1; s->menger_bytes = 0;   /* fresh buffers: no level yet */
     Cfg *c = &m->c;
     if (g_gguf) {
         s->gqe = malloc((size_t)m->gqe_max);
@@ -5497,7 +7032,16 @@ static int qwen_planar_record(Model *m, int layer, int eid, Slot *s, char *error
 }
 #endif
 
-static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
+/* B2.1: load at an explicit Menger level. Outside Menger mode `bits`
+ * is ignored and the container/GGUF paths are byte-for-byte the old
+ * ones (governor off = bit-identical). *bytes_read (if given) is the
+ * exact disk bytes this load read in Menger mode (header + prefix,
+ * 0 for q0), 0 outside it. Sets s->menger_bits/menger_bytes to the
+ * level now resident (-1/0 outside Menger mode). */
+static void load_expert_merged_bits(Model *m, int layer, int eid, Slot *s,
+                                    int bits, uint64_t *bytes_read) {
+    if (bytes_read) *bytes_read = 0;
+    s->menger_bits = -1; s->menger_bytes = 0;
     /* new bytes in the slot: the copy derived from the last ones (gq_slot_i8's int8,
      * gq_slot_file_rows' file rows, keyed by t8_eid) is stale. The CUDA tier's copy-mode
      * warm start reads every expert through one slot a thread whose eid never changes,
@@ -5557,6 +7101,47 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
         return;
     }
 #endif
+    if (m->c.menger_q30p) {
+        /* B1.2/B2.1: expert source is the Q30P package, at `bits`
+         * (existing callers pass c.menger_bits, the fixed
+         * COLI_MENGER_BITS level, via load_expert_merged below).
+         * The slot is the int8 layout (xf/qt/vk tiers
+         * are guarded off in Menger mode), so g/u/d + gs/us/ds are
+         * exactly the adapter's buffers. A load failure is fatal, like
+         * every other expert tensor error in this function: computing
+         * from a half-filled slot would be silent wrong output. */
+        if (!m->menger_dir || !s->g || !s->u || !s->d ||
+            !s->gs || !s->us || !s->ds || s->pw) {
+            fprintf(stderr, "[menger] layer %d expert %d: slot is not the "
+                            "int8 g/u/d layout (dir %p)\n",
+                    layer, eid, (void *)m->menger_dir);
+            exit(1);
+        }
+        char err[512]; uint64_t br = 0;
+        if (menger_q30_load_slot(m->menger_dir, bits,
+                                 layer, eid, q36_eh(&m->c), m->c.inter,
+                                 m->c.expert_gs, s->g, s->u, s->d,
+                                 s->gs, s->us, s->ds,
+                                 &br, err, sizeof err) != 0) {
+            fprintf(stderr, "[menger] %s -- refusing\n", err);
+            exit(1);
+        }
+        slot_free_i4(s);
+        s->is_int4 = 0;
+        s->menger_bits = bits;
+        s->menger_bytes = menger_q30_level_bytes(q36_eh(&m->c), m->c.inter,
+                                                 m->c.expert_gs, bits);
+        if (bytes_read) *bytes_read = br;
+        static uint64_t menger_loads, menger_bytes;
+        uint64_t nload = __atomic_add_fetch(&menger_loads, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&menger_bytes, br, __ATOMIC_RELAXED);
+        if (nload == 1)
+            fprintf(stderr, "[menger] first Q30P expert: layer %d expert %d "
+                            "q%d, %llu bytes read (prefix, not whole file "
+                            "unless q8)\n", layer, eid, bits,
+                    (unsigned long long)br);
+        return;
+    }
     char nm[256], qsnm[256];
     int la = m->active_of[layer];   /* container stores experts under active index */
     snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.merged_weight", la, eid);
@@ -5682,6 +7267,59 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
         st_read_raw(&m->S, nm, s->g, 1);
     }
     st_read_f32(&m->S, qsnm, s->gs, 0);
+}
+
+/* Existing callers: the fixed COLI_MENGER_BITS level in Menger mode,
+ * the container/GGUF load outside it -- unchanged behaviour. */
+static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
+    load_expert_merged_bits(m, layer, eid, s, m->c.menger_bits, NULL);
+}
+
+/* B2.1 delta upgrade of a resident Menger slot (old_bits >= 2):
+ * reads only the missing planes, sets the slot's level/bytes to the
+ * new level, *bytes_read = header + delta plane bytes exactly.
+ * Fatal on failure like every expert load here: the codes may be
+ * half-adjusted, and computing from them would be silent wrong
+ * output. Caller (expert_fetch_bits) owns cache hiding/busy rules. */
+static void upgrade_expert_merged(Model *m, int layer, int eid, Slot *s,
+                                  int old_bits, int new_bits,
+                                  uint64_t *bytes_read) {
+    if (!m->menger_dir || !s->g || !s->u || !s->d || s->pw) {
+        fprintf(stderr, "[menger] layer %d expert %d: upgrade slot is not "
+                        "the int8 g/u/d layout (dir %p)\n",
+                layer, eid, (void *)m->menger_dir);
+        exit(1);
+    }
+    char err[512]; uint64_t br = 0;
+    if (menger_q30_upgrade_slot(m->menger_dir, old_bits, new_bits,
+                                layer, eid, q36_eh(&m->c), m->c.inter,
+                                m->c.expert_gs, s->g, s->u, s->d,
+                                &br, err, sizeof err) != 0) {
+        fprintf(stderr, "[menger] %s -- refusing\n", err);
+        exit(1);
+    }
+    s->menger_bits = new_bits;
+    s->menger_bytes = menger_q30_level_bytes(q36_eh(&m->c), m->c.inter,
+                                             m->c.expert_gs, new_bits);
+    if (bytes_read) *bytes_read = br;
+}
+
+/* B2.1 zoom out to q0 in RAM, no IO: exact standby (zero codes and
+ * scales, as a q0 load leaves them). Only q0 is exact this way; a
+ * lower nonzero request against a higher resident slot is served
+ * as-is by expert_fetch_bits (better precision, zero IO, and the
+ * resident planes stay for a later zoom-in). */
+static void zoom_out_expert_q0(Model *m, Slot *s) {
+    int64_t ng = (int64_t)m->c.inter * q36_eh(&m->c);
+    int64_t nd = (int64_t)q36_eh(&m->c) * m->c.inter;
+    memset(s->g, 0, (size_t)ng);
+    memset(s->u, 0, (size_t)ng);
+    memset(s->d, 0, (size_t)nd);
+    memset(s->gs, 0, (size_t)scale_count_gu(&m->c) * sizeof(float));
+    memset(s->us, 0, (size_t)scale_count_gu(&m->c) * sizeof(float));
+    memset(s->ds, 0, (size_t)scale_count_d(&m->c) * sizeof(float));
+    s->menger_bits = 0;
+    s->menger_bytes = 0;
 }
 
 /* Robust int4 detection by on-disk size of one expert tensor (ignores a possibly
@@ -6176,90 +7814,214 @@ static void ehit_mark(Model *m, int layer, int eid){
  * of the expert it wants (g_pl_busy), and the loaders skip the one the engine
  * is reading (g_pl_engine). Placement only: the bytes a slot holds are
  * load_expert_merged's either way. q36_preload_start says where it runs. */
-#define Q36_PL_MAX 16
+#define Q36_PL_MAX 16   /* outside Menger mode; B1.4 sizes the pool from available parallelism */
 static int g_pl_on = 0, g_pl_threads = 0;
-static struct { int layer, eid; } g_pl_busy[Q36_PL_MAX], g_pl_engine = { -1, -1 };   /* under g_pilot_mx */
+static struct { int layer, eid; } *g_pl_busy, g_pl_engine = { -1, -1 };   /* [g_pl_threads], under g_pilot_mx */
 static int pl_busy_locked(int layer, int eid) {
     for (int i = 0; i < g_pl_threads; i++) if (g_pl_busy[i].layer == layer && g_pl_busy[i].eid == eid) return 1;
     return 0;
 }
-static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
+/* B2.1 byte-priced fetch. In Menger mode the slot returned holds at
+ * least `bits` precision: a resident higher level is used as-is
+ * (zero IO, resident planes kept for a later zoom-in -- the unpacked
+ * int8 compute costs the same at any level, so truncating in RAM
+ * would only destroy precision), a resident lower level >= q2 is
+ * upgraded in place reading only the missing planes (delta IO), a
+ * resident q0 (no scales/midpoint base) or an unstamped slot is
+ * full-loaded at `bits`, and q0 requested against a higher resident
+ * zooms out exactly in RAM (zero IO) so fixed-q0 semantics hold.
+ * *bytes_read (if given) is the exact disk bytes this fetch read:
+ * 0 on a sufficient hit / higher resident / q0 zoom-out,
+ * header+delta on upgrade, header+prefix on a full load.
+ * Mutation waits for busy == 0: codes are never rewritten under a
+ * caller computing from them. A caller must therefore not hold this
+ * expert's slot while fetching it at a higher level (moe fetches
+ * distinct experts before computing; holds are released first).
+ * While a slot is hidden for its upgrade/load, another fetch of the
+ * same expert waits on the per-expert in-flight registry (B2.1-fix:
+ * demand, PILOT and preload all register there) and then hits the
+ * published slot instead of duplicate-loading it. Outside Menger
+ * mode `bits` is ignored and behaviour is the historical cache
+ * exactly. */
+static void expert_fetch_bits(Model *m, int layer, int eid, int bits,
+                              Slot **out, int hold, uint64_t *bytes_read) {
+    if (bytes_read) *bytes_read = 0;
+    if (m->c.menger_q30p && !menger_bits_valid(bits)) {
+        fprintf(stderr, "[menger] expert_fetch_bits q%d is not one of "
+                        "0,2,4,6,8 -- refusing\n", bits);
+        exit(1);
+    }
     ehit_mark(m, layer, eid);   /* tocca solo m->ehit[layer][eid] */
     LCache *lc = &m->cache[layer];
-    pthread_mutex_lock(&g_pilot_mx);
-    while (g_pl_on && pl_busy_locked(layer, eid)) {   /* a loader is reading this very expert: take its copy */
-        pthread_mutex_unlock(&g_pilot_mx);
-        usleep(100);
+    Cfg *c = &m->c;
+    Slot *s = NULL;
+    int old_bits = -1, mutate = 0;   /* 0 miss-load, 1 delta, 2 q0 zoom, 3 full reload */
+    int miss_counted = 0;
+    double stall_since = 0;   /* eviction wait with nothing in flight (leak guard) */
+    for (;;) {
         pthread_mutex_lock(&g_pilot_mx);
-    }
-    Slot *hit = slot_indexed(m, layer, eid);
-    if (hit) {
-        m->hits++; hit->used = ++m->clock; *out = hit;
-        if (hold) slot_hold(hit);
-        pthread_mutex_unlock(&g_pilot_mx); return;
-    }
-    m->miss++;
-    Cfg *c = &m->c; Slot *s;
-    if (lc->n < lc->cap) { s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s); }
-    else {
-        /* LRU eviction: an unpinned slot first, else the oldest pinned one;
-         * never one being loaded or computed from. */
-        int lru = slot_victim(lc, layer, 0);
-        if (lru < 0) lru = slot_victim(lc, layer, 1);
-        while (lru < 0) {
-            /* Every slot is held or being loaded. Only this thread holds (the
-             * PILOT worker never does) and a moe run holds fewer slots than
-             * cap, so with nothing loading a hold leaked: say so, don't hang. */
-            int loading = 0;
-            for (int i = 0; i < lc->n; i++) if (lc->slots[i].eid < 0) loading = 1;
-            if (!loading) { fprintf(stderr, "qwen36: layer %d: all %d expert slots held, none loading\n", layer, lc->n); exit(1); }
-            /* EVERY slot is in flight: each buffer is owned by an unlocked pread
-             * in the pilot worker (or a demand load) that will publish into it.
-             * The old last resort (lru=0) stole such a slot mid-load — two writers
-             * racing the same slab, then whichever published last decided the
-             * expert id the resident bytes answered to. Wait for a publish instead
-             * and rescan; in-flight always drains because a load either finishes
-             * or the process is already dead in the water.
-             *
-             * Taken verbatim from olmoe.c, which this cache derives from and
-             * where this exact fallback was deleted for exactly this reason.
-             * Reachable whenever cap is smaller than the number of candidates a
-             * layer has in flight — PILOT queues up to 128 per layer — i.e. on
-             * any small-RAM box, and it corrupts silently rather than crashing. */
+        /* B2.1-fix: ANY loader (demand, PILOT, preload) reading this
+         * expert is in the per-expert registry: wait, then re-check
+         * and hit the slot it publishes -- never duplicate-load. */
+        if (inflight_contains_locked(m, layer, eid) ||
+            (g_pl_on && pl_busy_locked(layer, eid)) ||
+            (g_pl_engine.layer == layer && g_pl_engine.eid == eid)) {
             pthread_mutex_unlock(&g_pilot_mx);
-            sleep_ms(1);
-            pthread_mutex_lock(&g_pilot_mx);
-            lru = slot_victim(lc, layer, 1);
+            usleep(100);
+            continue;
         }
-        s = &lc->slots[lru]; s->pinned = 0;
-        if (vkt_ram_first(layer, s->eid)) vkt_ram_gave();
+        Slot *hit = slot_indexed(m, layer, eid);
+        if (hit) {
+            if (!c->menger_q30p ||
+                (bits == 0 ? hit->menger_bits == 0
+                           : hit->menger_bits >= bits)) {
+                m->hits++; hit->used = ++m->clock; *out = hit;
+                if (hold) slot_hold(hit);
+                pthread_mutex_unlock(&g_pilot_mx); return;
+            }
+            if (slot_busy(hit)) {
+                /* never rewrite codes under a computing caller */
+                pthread_mutex_unlock(&g_pilot_mx);
+                usleep(100);
+                continue;
+            }
+            /* B2.3: an upgrade grows the resident prefix; make byte
+             * room against other slots before claiming this one. */
+            if (bits > hit->menger_bits && hit->menger_bits >= 0)
+                menger_evict_for_bytes_locked(
+                    m, layer, hit,
+                    menger_q30_level_bytes(q36_eh(c), c->inter,
+                                           c->expert_gs, bits) -
+                    hit->menger_bytes);
+            if (!inflight_register_locked(m, layer, eid)) {
+                pthread_mutex_unlock(&g_pilot_mx);
+                usleep(100);
+                continue;
+            }
+            s = hit; old_bits = hit->menger_bits;
+            mutate = (bits == 0 && old_bits > 0) ? 2
+                   : (old_bits >= 2 && bits > old_bits) ? 1 : 3;
+            /* B2.1-fix: an upgrade or a q0 zoom is neither a hit
+             * (bytes were read / codes rewritten) nor a miss; they
+             * count in menger_upgrades / menger_q0_zooms instead. */
+            if (mutate == 3) m->miss++;
+            break;   /* mutation below, lock held */
+        }
+        /* Miss. Counted once even when the eviction wait loops. */
+        if (!miss_counted) { m->miss++; miss_counted = 1; }
+        /* B2.3: if the incoming prefix would push resident bytes
+         * over the cap, evict LRU residents first (their slots stay
+         * allocated and reusable); only then grow the cache. */
+        if (c->menger_q30p)
+            menger_evict_for_bytes_locked(
+                m, layer, NULL,
+                menger_q30_level_bytes(q36_eh(c), c->inter,
+                                       c->expert_gs, bits));
+        s = NULL;
+        if (c->menger_q30p) {
+            /* reuse a hidden, idle slot (byte-cap eviction leaves
+             * these; a slot a loader owns has menger_loading set) */
+            for (int i = 0; i < lc->n; i++)
+                if (lc->slots[i].eid < 0 && !lc->slots[i].menger_loading &&
+                    !slot_busy(&lc->slots[i])) { s = &lc->slots[i]; break; }
+        }
+        if (!s && lc->n < lc->cap) {
+            s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s);
+        }
+        if (!s) {
+            /* LRU eviction: an unpinned slot first, else the oldest
+             * pinned one; never one being loaded or computed from. */
+            int lru = slot_victim(lc, layer, 0);
+            if (lru < 0) lru = slot_victim(lc, layer, 1);
+            if (lru >= 0) {
+                s = &lc->slots[lru]; s->pinned = 0;
+                if (vkt_ram_first(layer, s->eid)) vkt_ram_gave();
+            }
+        }
+        if (s) {
+            if (!inflight_register_locked(m, layer, eid)) {
+                pthread_mutex_unlock(&g_pilot_mx);
+                usleep(100);
+                continue;
+            }
+            break;   /* load below, lock held */
+        }
+        /* Every slot is held or being loaded, and this expert is not
+         * among them. Wait and RE-CHECK from the top (B2.1-fix): the
+         * old loop only re-ran the victim scan, so an expert another
+         * thread published during the wait was evicted and loaded a
+         * second time. In-flight loads always drain; a stall with
+         * nothing in flight and nothing loading means a hold leaked
+         * (a moe run holds fewer slots than cap and the PILOT worker
+         * never holds), so after a long stall we still say so and
+         * stop instead of hanging forever. */
+        {
+            int loading = 0;
+            for (int i = 0; i < lc->n; i++)
+                if (lc->slots[i].eid < 0 || lc->slots[i].menger_loading)
+                    loading = 1;
+            if (!loading && g_inflight_n == 0) {
+                if (!stall_since) stall_since = now_s();
+                if (now_s() - stall_since > 30.0) {
+                    fprintf(stderr, "qwen36: layer %d: all %d expert slots held, none loading\n", layer, lc->n);
+                    exit(1);
+                }
+            } else stall_since = 0;
+        }
+        pthread_mutex_unlock(&g_pilot_mx);
+        sleep_ms(1);
     }
+    /* Hide before unlocking: eid < 0 slots are unevictable and
+     * unindexable while the IO/zoom runs unlocked. cache_hide clears
+     * menger_bits, so old_bits was saved above. */
     cache_hide(m, layer, s); s->used = ++m->clock;
-    g_pl_engine.layer = layer; g_pl_engine.eid = eid;
+    s->menger_loading = 1;
+    if (g_pl_engine.layer < 0) { g_pl_engine.layer = layer; g_pl_engine.eid = eid; }
     pthread_mutex_unlock(&g_pilot_mx);
     double t_read0 = now_s();
-    load_expert_merged(m, layer, eid, s);
+    uint64_t br = 0;
+    if (mutate == 1)
+        upgrade_expert_merged(m, layer, eid, s, old_bits, bits, &br);
+    else if (mutate == 2)
+        zoom_out_expert_q0(m, s);
+    else
+        load_expert_merged_bits(m, layer, eid, s,
+                                c->menger_q30p ? bits : c->menger_bits, &br);
     double t_read = now_s() - t_read0;
     pthread_mutex_lock(&g_pilot_mx);
     m->t_disk += t_read;        /* sotto lock: qui arrivano anche i thread del PILOT */
+    if (c->menger_q30p) {
+        /* B2.1-fix: per-source byte counters; the total is their sum.
+         * An upgrade's bytes are upgrade bytes, never demand bytes. */
+        m->menger_fetch_bytes += br;
+        if (mutate == 1) { m->menger_upgrades++; m->menger_upgrade_bytes += br; }
+        else if (mutate == 2) m->menger_q0_zooms++;
+        else m->menger_demand_bytes += br;
+    }
+    if (bytes_read) *bytes_read = br;
     cache_publish(m, layer, s, eid); s->pinned = m->is_pinned[layer * c->n_experts + eid]; s->used = ++m->clock;
-    g_pl_engine.layer = -1; g_pl_engine.eid = -1;
+    inflight_clear_locked(m, layer, eid);
+    if (g_pl_engine.layer == layer && g_pl_engine.eid == eid) {
+        g_pl_engine.layer = -1; g_pl_engine.eid = -1;
+    }
     if (hold) slot_hold(s);
     *out = s; pthread_mutex_unlock(&g_pilot_mx);
+}
+/* Existing callers: fixed COLI_MENGER_BITS level, behaviour unchanged
+ * (in fixed-level running every resident slot is already at that
+ * level, so no upgrade/zoom path is taken). */
+static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
+    expert_fetch_bits(m, layer, eid, m->c.menger_bits, out, hold, NULL);
 }
 static Model *g_pl_m; static int g_pl_next = 0, g_pl_done = 0, g_pl_loaded = 0; static double g_pl_t0;
 static void *q36_preload_worker(void *arg) {
     int me = (int)(intptr_t)arg; Model *m = g_pl_m; Cfg *c = &m->c;
-#if defined(__linux__) && defined(CPU_SETSIZE)   /* as omp_tune.h: only where the including source asked for the GNU names */
-    {   /* the engine's thread is bound to one core (OMP_PROC_BIND): do not inherit that, and stay out of its way */
-        cpu_set_t all; CPU_ZERO(&all);
-        long n = sysconf(_SC_NPROCESSORS_ONLN); if (n > CPU_SETSIZE) n = CPU_SETSIZE;
-        for (long i = 0; i < n; i++) CPU_SET((int)i, &all);
-        sched_setaffinity(0, sizeof all, &all);
-#ifdef SYS_gettid
-        setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
-#endif
-    }
+#if defined(__linux__) && defined(SYS_gettid)
+    /* Stay out of the engine's way by priority only. The worker
+     * used to widen its affinity to every online CPU, escaping a
+     * cpuset/container bound the operator set; the inherited mask
+     * is the bound now. */
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
 #endif
 #ifdef _OPENMP
     omp_set_num_threads(1);   /* load_expert_merged's parallel loops: no second team beside the engine's */
@@ -6273,14 +8035,30 @@ static void *q36_preload_worker(void *arg) {
         LCache *lc = &m->cache[layer];
         pthread_mutex_lock(&g_pilot_mx);
         if (lc->n >= lc->cap || slot_indexed(m, layer, eid) || pl_busy_locked(layer, eid) ||
+            inflight_contains_locked(m, layer, eid) ||
             (g_pl_engine.layer == layer && g_pl_engine.eid == eid)) { pthread_mutex_unlock(&g_pilot_mx); continue; }
+        /* B2.3: speculative fill never pushes resident bytes over
+         * the cap; demand fetches evict for their room instead. */
+        if (c->menger_q30p && m->menger_cache_byte_cap &&
+            m->menger_resident_bytes +
+                menger_q30_level_bytes(q36_eh(c), c->inter,
+                                       c->expert_gs, c->menger_bits) >
+                m->menger_cache_byte_cap) { pthread_mutex_unlock(&g_pilot_mx); continue; }
+        if (!inflight_register_locked(m, layer, eid)) { pthread_mutex_unlock(&g_pilot_mx); continue; }
         Slot *s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s);
         cache_hide(m, layer, s); s->used = 0;          /* never used yet: the first to go if the cache must evict */
+        s->menger_loading = 1;
         g_pl_busy[me].layer = layer; g_pl_busy[me].eid = eid;
         pthread_mutex_unlock(&g_pilot_mx);
-        load_expert_merged(m, layer, eid, s);
+        uint64_t br = 0;
+        load_expert_merged_bits(m, layer, eid, s, c->menger_bits, &br);
         pthread_mutex_lock(&g_pilot_mx);
+        if (c->menger_q30p) {   /* B2.1-fix: preload IO is counted, per source */
+            m->menger_fetch_bytes += br;
+            m->menger_preload_bytes += br;
+        }
         cache_publish(m, layer, s, eid); s->pinned = m->is_pinned[layer * c->n_experts + eid];
+        inflight_clear_locked(m, layer, eid);
         g_pl_busy[me].layer = -1; g_pl_busy[me].eid = -1; g_pl_loaded++;
         pthread_mutex_unlock(&g_pilot_mx);
     }
@@ -6303,9 +8081,18 @@ static void q36_preload_start(Model *m) {
             return;
         }
     }
-    int nt = getenv("Q36_PRELOAD_THREADS") ? atoi(getenv("Q36_PRELOAD_THREADS")) : 4;
-    if (nt < 1) nt = 1; if (nt > Q36_PL_MAX) nt = Q36_PL_MAX;
-    for (int i = 0; i < Q36_PL_MAX; i++) { g_pl_busy[i].layer = -1; g_pl_busy[i].eid = -1; }
+    long want = getenv("Q36_PRELOAD_THREADS") ? atol(getenv("Q36_PRELOAD_THREADS")) : 4;
+    /* B1.4: Menger pool is 1..available_parallelism, env only
+     * lowers; outside Menger the historical 1..16 stands. */
+    int nt = m->c.menger_q30p ? menger_clamp_threads(want)
+             : (int)(want < 1 ? 1 : want > Q36_PL_MAX ? Q36_PL_MAX : want);
+    g_pl_busy = malloc((size_t)nt * sizeof *g_pl_busy);
+    if (!g_pl_busy) {
+        fprintf(stderr, "[qwen36] preload: out of memory for the "
+                "worker table; preload off, demand loads continue\n");
+        return;
+    }
+    for (int i = 0; i < nt; i++) { g_pl_busy[i].layer = -1; g_pl_busy[i].eid = -1; }
     /* The slots' buffers are allocated here, on the engine's thread, and the loaders only fill
      * them. A loader that allocates takes the buffer from its own thread's malloc arena, and with
      * four loaders that cost the routed experts 5 ms a token for as long as the server ran (41.3
@@ -6319,12 +8106,22 @@ static void q36_preload_start(Model *m) {
     }
     g_pl_m = m; g_pl_t0 = now_s();
     pthread_mutex_lock(&g_pilot_mx); g_pl_threads = nt; g_pl_on = 1; pthread_mutex_unlock(&g_pilot_mx);
-    fprintf(stderr, "[qwen36] preload: filling the expert cache in the background (%d threads, Q36_PRELOAD=0 to skip)\n", nt);
-    for (int i = 0; i < nt; i++) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, q36_preload_worker, (void *)(intptr_t)i) != 0) { __atomic_add_fetch(&g_pl_done, 1, __ATOMIC_ACQ_REL); continue; }
-        pthread_detach(t);
+    MengerSpawn spawn = { q36_preload_worker, 1 };
+    const int created = menger_pool_start(nt, menger_spawn_one, &spawn);
+    if (created < nt) {
+        /* The workers that never started count as done, so the
+         * completion line still fires; none started at all turns
+         * preload off instead of leaving g_pl_on waiting forever. */
+        __atomic_add_fetch(&g_pl_done, nt - created, __ATOMIC_ACQ_REL);
+        fprintf(stderr, "[qwen36] preload pool degraded: %d of %d "
+                "worker threads started (spawn failure)\n", created, nt);
+        if (!created) {
+            pthread_mutex_lock(&g_pilot_mx); g_pl_on = 0; pthread_mutex_unlock(&g_pilot_mx);
+            fprintf(stderr, "[qwen36] preload off; demand loads continue\n");
+            return;
+        }
     }
+    fprintf(stderr, "[qwen36] preload: filling the expert cache in the background (%d threads, Q36_PRELOAD=0 to skip)\n", created);
 }
 static void expert_get(Model *m, int layer, int eid, Slot **out) { expert_fetch(m, layer, eid, out, 0); }
 /* expert_get for a caller that computes from the slot after the lock drops:
@@ -6659,6 +8456,10 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
 #ifdef _OPENMP
     threads = omp_get_max_threads();
     if (threads < 1) threads = 1;
+    /* B1.4: the scratch reservation priced the clamped team; a
+     * team raised after open must not index past it. */
+    if (m->c.menger_q30p && threads > menger_thread_cap())
+        threads = menger_thread_cap();
 #endif
     int gq = q_per_kv;
     {
@@ -6672,7 +8473,6 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
          * the single-head static loop's contiguous score stream. */
         if (S == 1 && gq < 4) gq = 1;
     }
-    const int nsub = q_per_kv / gq;
     const int kv16 = q36_kv16();
     int max_len = 0;
     for (int s = 0; s < S; s++) {
@@ -6681,22 +8481,41 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
         int len = qpos + 1 - t0;
         if (len > max_len) max_len = len;
     }
-    /* Pad row stride away from 4 KB multiples to prevent L1 set-aliasing across heads. */
-    int sc_stride = (max_len + 15) & ~15;
-    if (sc_stride < 16) sc_stride = 16;
-    if ((sc_stride & 1023) == 0) sc_stride += 16;
+    /* Pad row stride away from 4 KB multiples to prevent L1 set-aliasing across heads.
+     * menger_sc_stride is the one definition: the B1.4 reservation
+     * prices exactly this stride. */
+    int sc_stride = menger_sc_stride(max_len);
     size_t per_thr = (size_t)gq * (size_t)sc_stride;
     if (gq > 1) {
-        size_t need = (size_t)threads * per_thr;
-        if (need > m->attn_sc_grp_cap) {
-            free(m->attn_sc_grp);
-            m->attn_sc_grp = falloc((int64_t)need);
-            m->attn_sc_grp_cap = need;
+        uint64_t need64;
+        size_t need = 0;
+        if (!menger_checked_mul((uint64_t)threads, (uint64_t)per_thr,
+                                &need64) && need64 <= SIZE_MAX)
+            need = (size_t)need64;
+        if (!need || need > m->attn_sc_grp_cap) {
+            /* Fallible, and the old scratch stands until the new
+             * one exists (ensure_kv preallocates the bounded size
+             * in Menger mode, so this is the non-Menger growth
+             * path and a backstop): on failure degrade to the
+             * single-head rows attn_sc already holds -- same
+             * scores, no allocator exit mid-forward. */
+            float *grown = need ? coli_falloc_try((int64_t)need) : NULL;
+            if (grown) {
+                free(m->attn_sc_grp);
+                m->attn_sc_grp = grown;
+                m->attn_sc_grp_cap = need;
+            } else {
+                if (m->c.menger_q30p)
+                    fprintf(stderr, "[menger] grouped score scratch "
+                            "unavailable; single-head rows\n");
+                gq = 1;
+            }
         }
     }
+    const int nsub = q_per_kv / gq;   /* after any scratch degrade */
     const int nitems = S * KV * nsub;
     if (S == 1) {
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(threads)
         for (int it = 0; it < nitems; it++) {
             int tid = 0;
 #ifdef _OPENMP
@@ -6708,7 +8527,7 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
                            gq, nsub, kv16, sc_stride, sc, ctx, it);
         }
     } else {
-        #pragma omp parallel for schedule(dynamic, 1)
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
         for (int it = 0; it < nitems; it++) {
             int tid = 0;
 #ifdef _OPENMP
@@ -7826,6 +9645,39 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
             }
         } else {
             for (int kk = 0; kk < K; kk++) {
+                /* B2.2: q0-skip without renormalisation. The desired
+                 * level is the governor's per-expert level when one
+                 * is set (menger_level_of, the B3 hook's table), else
+                 * the fixed c.menger_bits. At q0 the expert is not
+                 * fetched and not computed at all: its contribution
+                 * is exactly zero, and the router weights -- already
+                 * renormalised over the full top-k above -- are NOT
+                 * renormalised again over the survivors. Renormalising
+                 * after the skip would silently hand the skipped
+                 * experts' mass to the rest; the rank-ablation
+                 * measurements (checklist B2.2) are against the
+                 * no-renorm form. Menger mode only: the tiers that
+                 * take the other paths are guarded off for Q30P. */
+                if (c->menger_q30p) {
+                    int want = m->menger_level_of
+                        ? m->menger_level_of[(int64_t)layer * E + idx[kk]]
+                        : -1;
+                    if (want < 0) want = c->menger_bits;
+                    if (want == 0) { m->menger_q0_skips++; continue; }
+                    Slot *e;
+                    expert_fetch_bits(m, layer, idx[kk], want, &e, 1, NULL);
+                    slot_ensure_int8(m, e);
+                    matmul_qe(g, xs, e->g, e->gs, D, I);
+                    matmul_qe(u, xs, e->u, e->us, D, I);
+                    for (int i = 0; i < I; i++) { float gv = g[i]; g[i] = (gv / (1.f + expf(-gv))) * u[i]; }
+                    matmul_qd(hh, g, e->d, e->ds, I, D);
+                    slot_release(e);
+                    if (l->post_en) rmsnorm_scaled(hh, hh, l->post_en, D, c->post_eps);   /* Muse Spark */
+                    float w = val[kk];
+                    float *os = out + (int64_t)s*D;
+                    for (int d = 0; d < D; d++) os[d] += w * hh[d];
+                    continue;
+                }
                 Slot *e = expert_hold(m, layer, idx[kk]);   /* the PILOT worker may not evict it mid-matmul */
                 slot_ensure_int8(m, e);
                 matmul_qe(g, xs, e->g, e->gs, D, I);
@@ -8958,10 +10810,25 @@ static void q36_seq_free(Model *m, Q36Seq *q) {
     }
     free(q->K); free(q->V); free(q->DN_rec); free(q->DN_conv);
     kv_prefix_free(&q->kvp); free(q->mpos); free(q->ring_pos);
+    if (q->menger_kv_bytes) menger_kv_release(q->menger_kv_bytes);
     memset(q, 0, sizeof *q);
 }
 static int q36_seq_alloc(Model *m, Q36Seq *q) {
     Cfg *c = &m->c; memset(q, 0, sizeof *q);
+    if (c->menger_q30p) {
+        /* B1.4: every conversation's KV is budget-reserved before
+         * it is allocated; over budget is a clean refusal. */
+        char budget_err[512];
+        q->menger_kv_bytes = menger_kv_state_bytes(m, m->kv_cap, 0);
+        if (!q->menger_kv_bytes ||
+            menger_kv_reserve(q->menger_kv_bytes, budget_err,
+                              sizeof budget_err)) {
+            fprintf(stderr, "%s\n", q->menger_kv_bytes ? budget_err
+                    : "[menger] KV geometry does not price -- refusing");
+            q->menger_kv_bytes = 0;
+            return 0;
+        }
+    }
     int n = c->n_layers;
     q->K = calloc((size_t)n, sizeof(void *)); q->V = calloc((size_t)n, sizeof(void *));
     q->DN_rec = calloc((size_t)n, sizeof(float *)); q->DN_conv = calloc((size_t)n, sizeof(float *));
@@ -8972,9 +10839,14 @@ static int q36_seq_alloc(Model *m, Q36Seq *q) {
     }
     for (int i = 0; ok && i < n; i++) {
         if (c->is_attn[i]) {
-            size_t kv = (size_t)c->kv_heads * q36_kv_rows(m, i) * c->k_head_dim;
-            q->K[i] = malloc(kv * q36_kv_es()); q->V[i] = malloc(kv * q36_kv_es());
-            ok = q->K[i] && q->V[i];
+            uint64_t kv;
+            ok = !menger_checked_mul((uint64_t)c->kv_heads,
+                                     (uint64_t)q36_kv_rows(m, i), &kv) &&
+                 !menger_checked_mul(kv, (uint64_t)c->k_head_dim, &kv) &&
+                 !menger_checked_mul(kv, (uint64_t)q36_kv_es(), &kv) &&
+                 kv <= SIZE_MAX &&
+                 (q->K[i] = malloc((size_t)kv)) != NULL &&
+                 (q->V[i] = malloc((size_t)kv)) != NULL;
         } else if (m->DN_rec[i]) {
             q->DN_rec[i] = calloc(q36_rec_cells(c), sizeof(float));
             q->DN_conv[i] = calloc((size_t)c->dn_conv_dim * (c->dn_convk - 1), sizeof(float));
@@ -9072,9 +10944,11 @@ static float *q36_step_rows(Model *m, const Q36Row *rows, const int *ids, int S,
 
 /* queue (layer, eid) for the prefetch pool unless resident or already queued; returns 1 if queued */
 static int pilot_enqueue(Model *m, int layer, int eid) {
+    if (g_pilot_failed) return 0;
     Cfg *c = &m->c; const int gidx = layer * c->n_experts + eid;
     pthread_mutex_lock(&g_pilot_mx);
-    if (slot_indexed(m, layer, eid) || m->is_queued[gidx]) { pthread_mutex_unlock(&g_pilot_mx); return 0; }
+    if (slot_indexed(m, layer, eid) || m->is_queued[gidx] ||
+        inflight_contains_locked(m, layer, eid)) { pthread_mutex_unlock(&g_pilot_mx); return 0; }
     m->is_queued[gidx] = 1;
     pthread_mutex_unlock(&g_pilot_mx);
     unsigned w2 = __atomic_load_n(&pilot_w, __ATOMIC_RELAXED);
@@ -9091,22 +10965,47 @@ static void pilot_realload(Model *m, int layer, int eid) {
     pthread_mutex_lock(&g_pilot_mx);
     if (!m->is_queued[layer * c->n_experts + eid]) { pthread_mutex_unlock(&g_pilot_mx); return; }
     if (slot_indexed(m, layer, eid)) { m->is_queued[layer*c->n_experts+eid]=0; pthread_mutex_unlock(&g_pilot_mx); return; }
-    Slot *s;
-    if (lc->n < lc->cap) { s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s); }
-    else {
+    /* B2.1-fix: PILOT shares the in-flight registry with demand and
+     * preload. Another loader is already reading this expert and
+     * will publish it; the queue mark has done its job. */
+    if (inflight_contains_locked(m, layer, eid)) { m->is_queued[layer*c->n_experts+eid]=0; pthread_mutex_unlock(&g_pilot_mx); return; }
+    /* B2.3: a speculative load never pushes resident bytes over the
+     * cap; a later demand fetch evicts for its room instead. */
+    if (c->menger_q30p && m->menger_cache_byte_cap &&
+        m->menger_resident_bytes +
+            menger_q30_level_bytes(q36_eh(c), c->inter,
+                                   c->expert_gs, c->menger_bits) >
+            m->menger_cache_byte_cap) { m->is_queued[layer*c->n_experts+eid]=0; pthread_mutex_unlock(&g_pilot_mx); return; }
+    Slot *s = NULL;
+    if (c->menger_q30p) {
+        /* reuse a hidden, idle slot (byte-cap eviction leaves these) */
+        for (int i = 0; i < lc->n; i++)
+            if (lc->slots[i].eid < 0 && !lc->slots[i].menger_loading &&
+                !slot_busy(&lc->slots[i])) { s = &lc->slots[i]; break; }
+    }
+    if (!s && lc->n < lc->cap) { s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s); }
+    if (!s) {
         int lru = slot_victim(lc, layer, 0);
         if (lru < 0) { m->is_queued[layer*c->n_experts+eid]=0; pthread_mutex_unlock(&g_pilot_mx); return; }
         s = &lc->slots[lru]; s->pinned = 0;
         if (vkt_ram_first(layer, s->eid)) vkt_ram_gave();
     }
+    if (!inflight_register_locked(m, layer, eid)) { m->is_queued[layer*c->n_experts+eid]=0; pthread_mutex_unlock(&g_pilot_mx); return; }
     cache_hide(m, layer, s); s->used = ++m->clock;
+    s->menger_loading = 1;
     pthread_mutex_unlock(&g_pilot_mx);
     double t_read0 = now_s();
-    load_expert_merged(m, layer, eid, s);
+    uint64_t br = 0;
+    load_expert_merged_bits(m, layer, eid, s, c->menger_bits, &br);
     double t_read = now_s() - t_read0;
     pthread_mutex_lock(&g_pilot_mx);
     m->t_disk += t_read;        /* sotto lock: qui arrivano anche i thread del PILOT */
+    if (c->menger_q30p) {   /* B2.1-fix: PILOT IO is counted, per source */
+        m->menger_fetch_bytes += br;
+        m->menger_pilot_bytes += br;
+    }
     cache_publish(m, layer, s, eid); s->pinned = m->is_pinned[layer*c->n_experts+eid]; s->used = ++m->clock;
+    inflight_clear_locked(m, layer, eid);
     m->is_queued[layer*c->n_experts+eid] = 0; pthread_mutex_unlock(&g_pilot_mx);
 }
 
@@ -9126,6 +11025,7 @@ static void *pilot_worker(void *arg) {
 }
 
 static void pilot_prefetch(Model *m, int lnext, const float *x, int S) {
+    if (g_pilot_failed) return;
     if (lnext < 0 || lnext >= m->c.n_layers || m->c.n_experts == 0) return;
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts;
     ensure_pilot_worker_started(m);
@@ -9276,6 +11176,7 @@ static Q36PinState *q36_pin_state_save(Model *m, Q36PinState *reuse){
 }
 
 static void pin_save(Model *m, const int *ids, int n, const float *logit){
+    if (m->c.menger_q30p) return;   /* B1.4: no KV copies outside the budget */
     Cfg *c = &m->c;
     coli_pin_pool_init(&g_pins, c->vocab);
     ColiPin *k = coli_pin_store(&g_pins, ids, n, logit);
@@ -9318,6 +11219,7 @@ static void q36_pin_state_put(Model *m, const Q36PinState *st){
 /* Se la fotografia e un prefisso del nuovo prompt, la si rimette e si riparte
  * da li. Restituisce quanti token sono gia fatti, 0 se non si applica. */
 static int pin_restore(Model *m, const int *ids, int n){
+    if (m->c.menger_q30p) return 0;   /* B1.4: see pin_save */
     Cfg *c = &m->c;
     g_pin_logit = NULL;
     /* Il piu profondo degli scatti che sia un prefisso stretto di questo
@@ -9423,6 +11325,7 @@ static void q36_park_copy(const Cfg *c, void *kv, int rows, void *copy, int r, i
 }
 static int q36_park_rows(const Model *m, int i, int n) { int R = q36_kv_rows(m, i); return n < R ? n : R; }
 static void q36_park(Model *m, int np, int max_tok) {
+    if (m->c.menger_q30p) return;   /* B1.4: parked KV copies are outside the budget */
     if (QWEN_GRAPH(m)) return;   /* the copies are the CPU engine's state; the graph's is on the GPU */
     const char *e = getenv("COLI_PARK"), *mn = getenv("COLI_PARK_MIN");
     const int H = m->kvp.len, gen = max_tok < Q36_PARK_GEN ? max_tok : Q36_PARK_GEN,
@@ -9646,6 +11549,7 @@ static Q36PsState *q36_ps_state_save(Model *m, size_t *bytes) {
 }
 /* kept for later requests: ids[0, P) as the Model holds them now, with its state at P (with_state) */
 static void q36_ps_save(Model *m, const int *ids, int P, int with_state) {
+    if (m->c.menger_q30p) return;   /* B1.4: stored KV copies are outside the budget */
     if (!q36_ps_on(m) || P < g_q36_ps.B || m->kvp.tainted || m->kv_len != P) return;
     if (!with_state && q36_ps_needs_state(m)) return;   /* blocks alone serve nothing here */
     ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * m->c.n_layers * sizeof *parts);
@@ -9659,6 +11563,7 @@ static void q36_ps_save(Model *m, const int *ids, int P, int with_state) {
 /* The deepest prefix the store holds of ids[0, np), when it reaches past `held` positions: its rows
  * and state put back, the record and the chains told. The positions now held; 0 when nothing. */
 static int q36_ps_take(Model *m, const int *ids, int np, int held) {
+    if (m->c.menger_q30p) return 0;   /* B1.4: see q36_ps_save */
     if (!q36_ps_on(m) || np < 2) return 0;
     const Cfg *c = &m->c;
     ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * c->n_layers * sizeof *parts);
@@ -9740,7 +11645,9 @@ static struct { int *ids; int len, cap; float *logit; Q36PinState *st; } g_q36_p
 static int q36_pes_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_PROMPT_SNAPSHOT"); on = !(e && *e == '0'); }
-    return on && g_q36_mux_slots == 1 && !kv_prefix_off();
+    /* B1.4: the snapshot's state copy is outside the KV budget. */
+    return on && !g_menger_q30p_mode && g_q36_mux_slots == 1 &&
+           !kv_prefix_off();
 }
 
 /* After a prompt read to its end: its ids and its first token's logits now, the state once
@@ -9829,22 +11736,106 @@ static int q36_pes_after_abort(Model *m, int pos_base, int S) {
     return 1;
 }
 
+/* B1.4: would the KV state this path is about to allocate fit the
+ * budget, transient peak included? The Model's own whole-context
+ * state plus `extra` further conversations (KV_SLOTS). Growing
+ * beside live buffers reserves the NEW state on top of the held
+ * one until the swap (the peak is real memory); a first allocation
+ * already reserved at model_init (expert-cache sizing) needs
+ * nothing more. Serve and decide ask before ACCEPT/allocating so
+ * an over-budget request is a clean ERROR, not a process exit;
+ * ensure_kv re-checks as the backstop for the CLI paths.
+ * 0 fits, -1 refusal in err. */
+static int menger_kv_precheck(Model *m, int extra, char *err,
+                              size_t err_cap) {
+    if (!m->c.menger_q30p) return 0;
+    const int rows = qwen36_max_ctx();
+    uint64_t need = 0;
+    if (!m->K || m->kv_cap < rows) {
+        uint64_t state = menger_kv_state_bytes(m, rows, 1);
+        if (!state) {
+            snprintf(err, err_cap, "[menger] KV geometry does not "
+                     "price (layers/kv_heads/head_dim) -- refusing");
+            return -1;
+        }
+        need = m->K ? state
+                    : (state > m->menger_kv_bytes
+                           ? state - m->menger_kv_bytes : 0);
+    }
+    if (extra > 0) {
+        uint64_t state = menger_kv_state_bytes(m, rows, 0), more;
+        if (!state ||
+            menger_checked_mul(state, (uint64_t)extra, &more) ||
+            menger_checked_add(need, more, &need)) {
+            snprintf(err, err_cap, "[menger] KV geometry does not "
+                     "price (layers/kv_heads/head_dim) -- refusing");
+            return -1;
+        }
+    }
+    return menger_kv_budget_peek(need, err, err_cap);
+}
+
 /* Allocate (once) or reuse the KV cache across requests. Grows only when a
- * longer context is needed; never shrinks. Frees the previous buffers on
- * growth so the server doesn't leak KV memory across requests. */
-static void ensure_kv(Model *m){
+ * longer context is needed; never shrinks. Fallible: every new buffer
+ * (K/V rows, ring record, attention score rows and, in Menger mode, the
+ * grouped score scratch at its exact bounded size) is allocated BEFORE
+ * the old state is touched, so a failure -- budget refusal or OOM --
+ * leaves the previous cache whole and returns -1 for the caller to
+ * refuse cleanly (ERROR frame, decide failure, CLI exit). The transient
+ * peak of old-plus-new is budget-reserved before a byte moves and the
+ * old reservation is released only after the swap. */
+static int ensure_kv(Model *m){
     Cfg *c = &m->c;
+    if (c->menger_q30p && !menger_context_ok(m->max_t)) {
+        fprintf(stderr, "[menger] context %d exceeds the pilot "
+                "ceiling of %d tokens -- refusing (no silent "
+                "truncation)\n", m->max_t, MENGER_CTX_MAX);
+        return -1;
+    }
 #ifdef QWEN36_METAL_GRAPH
     if (m->graph) {
-        if (!qg_reserve(m, m->max_t)) { fprintf(stderr, "[qwen36-metal] cannot reserve the KV cache\n"); exit(1); }
+        if (!qg_reserve(m, m->max_t)) { fprintf(stderr, "[qwen36-metal] cannot reserve the KV cache\n"); return -1; }
         /* The graph keeps its rows when it grows, so the record of what built
          * them stays too (kv_prefix_reuse). */
         if (m->kvp.cap < m->max_t &&
             !(m->kvp.fed ? kv_prefix_grow(&m->kvp, m->max_t, m->kvp.len) : kv_prefix_alloc(&m->kvp, m->max_t)))
             kv_prefix_clear(&m->kvp);
-        return;
+        return 0;
     }
 #endif
+    uint64_t menger_state = 0, menger_extra_reserve = 0;
+    const uint64_t menger_held = m->menger_kv_bytes;
+    if (c->menger_q30p) {
+        /* B1.4: the whole pilot context, allocated once at its
+         * explicit price and budget-checked before a byte moves.
+         * A context past 1024 refuses here as the backstop for
+         * every caller that forgot to ask (serve/decide precheck
+         * and answer with an ERROR instead). */
+        const int rows = qwen36_max_ctx();
+        if (m->K && m->kv_cap >= rows) { m->max_t = m->kv_cap; return 0; }
+        menger_state = menger_kv_state_bytes(m, rows, 1);
+        /* Transient peak: beside live buffers the new state is
+         * reserved whole on top of the held reservation; a first
+         * allocation may already stand reserved from model_init. */
+        menger_extra_reserve = m->K ? menger_state
+            : (menger_state > menger_held ? menger_state - menger_held : 0);
+        char budget_err[512];
+        if (!menger_state ||
+            menger_kv_reserve(menger_extra_reserve, budget_err,
+                              sizeof budget_err)) {
+            fprintf(stderr, "%s\n", menger_state ? budget_err
+                    : "[menger] KV geometry does not price -- refusing");
+            return -1;
+        }
+        fprintf(stderr, "[menger] KV: %llu bytes/token x %d tokens "
+                "= %llu bytes KV, %llu reserved with scratch "
+                "(float32, context ceiling %d)\n",
+                (unsigned long long)menger_kv_per_token(m), rows,
+                (unsigned long long)menger_kv_bytes(
+                    menger_kv_per_token(m), rows),
+                (unsigned long long)menger_state, MENGER_CTX_MAX);
+        m->max_t = rows;
+    }
     if (m->kv_cap >= m->max_t && m->K) {
         /* max_t is the ROW STRIDE of the KV cache, not just a capacity: a row
          * lives at (head*max_t + position)*head_dim. Callers set it per request
@@ -9854,7 +11845,8 @@ static void ensure_kv(Model *m){
          * earlier turn wrote, so the stride has to stay the one they were
          * written with: the allocation's, which is kv_cap. */
         m->max_t = m->kv_cap;
-        return;
+        if (menger_extra_reserve) menger_kv_release(menger_extra_reserve);
+        return 0;
     }
 #ifdef COLI_CUDA
     Q36CChain *ch = q36cc_of(m);
@@ -9881,7 +11873,7 @@ static void ensure_kv(Model *m){
      * on every turn (LFM3-VL-2B on CUDA: a prompt of a new length 48 ms instead of 35). The
      * RAM plan reserves the whole context's cache already. */
     /* planned (coli_kv_plan.h): the whole context's rows at the first allocation, so the rows never move */
-    if (m->max_t < qwen36_max_ctx()) {
+    if (!c->menger_q30p && m->max_t < qwen36_max_ctx()) {
         const int top = qwen36_max_ctx(), R = q36_ring_for(c, top);
         double b = 0;
         for (int i = 0; i < c->n_layers; i++)
@@ -9908,58 +11900,137 @@ static void ensure_kv(Model *m){
      * keeps its buffer; one that was linear (a context no longer than the ring) holds
      * positions [0, keep) in rows [0, keep), which are their rows in the ring too. */
     int old_ring = m->K ? m->kv_ring : 0, ring = q36_ring_for(c, m->max_t);
+    int *new_ring_pos = NULL;
     if (ring && ring != old_ring) {
-        int *rp = malloc((size_t)ring * sizeof(int));
-        if (!rp) { ring = 0; }
-        else {
-            for (int r = 0; r < ring; r++) rp[r] = r < keep ? r : -1;
-            free(m->ring_pos); m->ring_pos = rp;
-        }
+        new_ring_pos = malloc((size_t)ring * sizeof(int));
+        if (!new_ring_pos) { ring = 0; }
+        else for (int r = 0; r < ring; r++) new_ring_pos[r] = r < keep ? r : -1;
     }
-    if (!ring) { free(m->ring_pos); m->ring_pos = NULL; }
-    m->K = calloc((size_t)c->n_layers, sizeof(void *)); m->V = calloc((size_t)c->n_layers, sizeof(void *));
     const size_t es = q36_kv_es();
 #ifdef COLI_CUDA
     const int parallel_copy = g_cuda_chain && q36cc_prompt_cache_enabled(ch);
 #else
     const int parallel_copy = 0;
 #endif
-    for (int i = 0; i < c->n_layers; i++){
-        if (c->is_attn[i]){
-            int64_t kvd = c->k_head_dim;
-            int win = ring && c->win_layer && c->win_layer[i];
-            if (win && old_ring == ring && oldK && oldK[i]) {   /* the ring as it is */
-                m->K[i] = oldK[i]; m->V[i] = oldV[i]; oldK[i] = oldV[i] = NULL;
-                continue;
-            }
-            int rows = win ? ring : m->max_t;
-            m->K[i] = malloc((size_t)c->kv_heads * rows * kvd * es);
-            m->V[i] = malloc((size_t)c->kv_heads * rows * kvd * es);
-            if (!m->K[i] || !m->V[i]) { fprintf(stderr, "OOM KV cache, layer %d\n", i); exit(1); }
-            if (!parallel_copy && keep > 0 && oldK && oldK[i] && oldV[i]) {
-                int ostride = old_ring && c->win_layer && c->win_layer[i] ? old_ring : old_stride;
+    /* Attention scores: one row per thread, indexed by absolute position, so
+     * each row must hold max_t entries. Sized here rather than in attention()
+     * because it grows with the context exactly like the KV cache does, and
+     * because a per-call allocation would run 10x per token. The grouped
+     * scratch is preallocated at its exact bounded size in Menger mode
+     * (threads clamped, gq = q_per_kv, exact padded stride), so attention
+     * never allocates inside a forward there. */
+    int sc_thr = 1;
+#ifdef _OPENMP
+    sc_thr = omp_get_max_threads();
+    if (sc_thr < 1) sc_thr = 1;
+    if (c->menger_q30p && sc_thr > menger_thread_cap())
+        sc_thr = menger_thread_cap();
+#endif
+    /* Every allocation below goes through the fault-injection
+     * wrappers (inert outside Menger mode / without the hook):
+     * a failure at any ordinal, mid-growth included, lands in
+     * the same rollback. */
+    void **newK = menger_kv_calloc(c->menger_q30p,
+                                   (size_t)c->n_layers, sizeof(void *));
+    void **newV = menger_kv_calloc(c->menger_q30p,
+                                   (size_t)c->n_layers, sizeof(void *));
+    float *new_sc = NULL, *new_grp = NULL;
+    size_t grp_cap = 0;
+    int ok = newK && newV;
+    if (ok) {
+        uint64_t cells;
+        ok = !menger_checked_mul((uint64_t)sc_thr, (uint64_t)m->max_t,
+                                 &cells) && cells <= INT64_MAX &&
+             (new_sc = menger_kv_falloc(c->menger_q30p,
+                                        (int64_t)cells)) != NULL;
+    }
+    if (ok && c->menger_q30p) {
+        int gq = c->kv_heads > 0 ? c->q_heads / c->kv_heads : 1;
+        if (gq < 1) gq = 1;
+        uint64_t cells;
+        ok = !menger_checked_mul((uint64_t)sc_thr, (uint64_t)gq, &cells) &&
+             !menger_checked_mul(cells,
+                                 (uint64_t)menger_sc_stride(m->max_t),
+                                 &cells) &&
+             cells <= INT64_MAX &&
+             (new_grp = menger_kv_falloc(c->menger_q30p,
+                                         (int64_t)cells)) != NULL;
+        if (ok) grp_cap = (size_t)cells;
+    }
+    for (int i = 0; ok && i < c->n_layers; i++){
+        if (!c->is_attn[i]) continue;
+        int win = ring && c->win_layer && c->win_layer[i];
+        if (win && old_ring == ring && oldK && oldK[i]) {   /* the ring as it is */
+            newK[i] = oldK[i]; newV[i] = oldV[i];
+            continue;
+        }
+        int rows = win ? ring : m->max_t;
+        uint64_t bytes;
+        ok = !menger_checked_mul((uint64_t)c->kv_heads, (uint64_t)rows,
+                                 &bytes) &&
+             !menger_checked_mul(bytes, (uint64_t)c->k_head_dim, &bytes) &&
+             !menger_checked_mul(bytes, (uint64_t)es, &bytes) &&
+             bytes <= SIZE_MAX &&
+             (newK[i] = menger_kv_malloc(c->menger_q30p,
+                                         (size_t)bytes)) != NULL &&
+             (newV[i] = menger_kv_malloc(c->menger_q30p,
+                                         (size_t)bytes)) != NULL;
+    }
+    if (!ok) {
+        /* Nothing of the old state was touched: free the partial
+         * new buffers, hand the peak reservation back, refuse. */
+        fprintf(stderr, "%sOOM KV cache at %d positions -- refusing "
+                "(previous state kept)\n",
+                c->menger_q30p ? "[menger] " : "", m->max_t);
+        if (newK) for (int i = 0; i < c->n_layers; i++)
+            if (!(ring && old_ring == ring && oldK && newK[i] == oldK[i]))
+                free(newK[i]);
+        if (newV) for (int i = 0; i < c->n_layers; i++)
+            if (!(ring && old_ring == ring && oldV && newV[i] == oldV[i]))
+                free(newV[i]);
+        free(newK); free(newV); free(new_sc); free(new_grp);
+        free(new_ring_pos);
+        if (menger_extra_reserve) menger_kv_release(menger_extra_reserve);
+        /* max_t is the old cache's row stride, not just a
+         * capacity: leaving it at the growth target would make
+         * every reader of the kept state stride past its rows.
+         * Roll it back with the buffers (a first allocation has
+         * no stride to keep: kv_cap is 0 and max_t stays the
+         * request a repeated ensure retries). */
+        if (oldK) m->max_t = old_stride;
+        return -1;
+    }
+    if (keep > 0 && oldK && oldV) {
+        if (parallel_copy) {
+            #pragma omp parallel for collapse(2)
+            for (int i = 0; i < c->n_layers; i++) {
                 for (int h = 0; h < c->kv_heads; h++) {
-                    memcpy(q36_kv_ptr(m->K[i], (int64_t)h*rows*kvd),
+                    if (!c->is_attn[i] || !oldK[i] || !oldV[i] ||
+                        newK[i] == oldK[i]) continue;
+                    int64_t kvd = c->k_head_dim;
+                    int win = ring && c->win_layer && c->win_layer[i];
+                    int rows = win ? ring : m->max_t;
+                    int ostride = old_ring && c->win_layer && c->win_layer[i] ? old_ring : old_stride;
+                    memcpy(q36_kv_ptr(newK[i], (int64_t)h*rows*kvd),
                            q36_kv_ptr(oldK[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
-                    memcpy(q36_kv_ptr(m->V[i], (int64_t)h*rows*kvd),
+                    memcpy(q36_kv_ptr(newV[i], (int64_t)h*rows*kvd),
                            q36_kv_ptr(oldV[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
                 }
             }
-        } else { m->K[i] = NULL; m->V[i] = NULL; }
-    }
-    if (parallel_copy && keep > 0 && oldK && oldV) {
-        #pragma omp parallel for collapse(2)
-        for (int i = 0; i < c->n_layers; i++) {
-            for (int h = 0; h < c->kv_heads; h++) {
-                if (!c->is_attn[i] || !oldK[i] || !oldV[i]) continue;
+        } else {
+            for (int i = 0; i < c->n_layers; i++){
+                if (!c->is_attn[i] || !oldK[i] || !oldV[i] ||
+                    newK[i] == oldK[i]) continue;
                 int64_t kvd = c->k_head_dim;
                 int win = ring && c->win_layer && c->win_layer[i];
                 int rows = win ? ring : m->max_t;
                 int ostride = old_ring && c->win_layer && c->win_layer[i] ? old_ring : old_stride;
-                memcpy(q36_kv_ptr(m->K[i], (int64_t)h*rows*kvd),
-                       q36_kv_ptr(oldK[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
-                memcpy(q36_kv_ptr(m->V[i], (int64_t)h*rows*kvd),
-                       q36_kv_ptr(oldV[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
+                for (int h = 0; h < c->kv_heads; h++) {
+                    memcpy(q36_kv_ptr(newK[i], (int64_t)h*rows*kvd),
+                           q36_kv_ptr(oldK[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
+                    memcpy(q36_kv_ptr(newV[i], (int64_t)h*rows*kvd),
+                           q36_kv_ptr(oldV[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
+                }
             }
         }
     }
@@ -9971,7 +12042,24 @@ static void ensure_kv(Model *m){
                         "%.2f GiB of their cache instead of %.2f\n", nw, ring, c->window, ring - c->window, m->max_t,
                 nw * row * ring, nw * row * m->max_t);
     }
+    /* The swap: old buffers and scratch go only now. */
+    if (oldK){
+        for (int i = 0; i < c->n_layers; i++){
+            if (oldK[i] && oldK[i] != newK[i]) free(oldK[i]);
+            if (oldV[i] && oldV[i] != newV[i]) free(oldV[i]);
+        }
+        free(oldK); free(oldV);
+    }
+    if (new_ring_pos) { free(m->ring_pos); m->ring_pos = new_ring_pos; }
+    else if (!ring) { free(m->ring_pos); m->ring_pos = NULL; }
+    m->K = newK; m->V = newV;
     m->kv_ring = ring;
+    free(m->attn_sc); m->attn_sc = new_sc; m->attn_sc_thr = sc_thr;
+    if (new_grp) {
+        free(m->attn_sc_grp);
+        m->attn_sc_grp = new_grp; m->attn_sc_grp_cap = grp_cap;
+    }
+    m->kv_cap = m->max_t;
     if (!oldK) {   /* the first cache: its numbers, said once */
         double gib = 0;
         for (int i = 0; i < c->n_layers; i++)
@@ -9979,22 +12067,14 @@ static void ensure_kv(Model *m){
         fprintf(stderr, "[qwen36] KV cache: %s, %.2f GiB at %d positions%s\n", q36_kv16() ? "float16" : "float32", gib, m->max_t,
                 q36_kv16() ? " (half of float32; Q36_KV=f32 keeps float32)" : "");
     }
-    if (oldK){
-        for (int i = 0; i < c->n_layers; i++){ if (oldK[i]) free(oldK[i]); if (oldV[i]) free(oldV[i]); }
-        free(oldK); free(oldV);
+    if (c->menger_q30p) {
+        /* Settle the peak: the held reservation now stands for
+         * exactly the new state. */
+        if (oldK && menger_held) menger_kv_release(menger_held);
+        else if (!oldK && menger_held > menger_state)
+            menger_kv_release(menger_held - menger_state);
+        m->menger_kv_bytes = menger_state;
     }
-    /* Attention scores: one row per thread, indexed by absolute position, so
-     * each row must hold max_t entries. Sized here rather than in attention()
-     * because it grows with the context exactly like the KV cache does, and
-     * because a per-call allocation would run 10x per token. */
-    free(m->attn_sc);
-    m->attn_sc_thr = 1;
-#ifdef _OPENMP
-    m->attn_sc_thr = omp_get_max_threads();
-    if (m->attn_sc_thr < 1) m->attn_sc_thr = 1;
-#endif
-    m->attn_sc = falloc((int64_t)m->attn_sc_thr * m->max_t);
-    m->kv_cap = m->max_t;
     /* The record describes those same positions, so it survives with them. If
      * its own allocation fails, reuse simply stops: this is an optimisation and
      * must never be the reason a turn fails. */
@@ -10004,6 +12084,7 @@ static void ensure_kv(Model *m){
     } else if (!kv_prefix_alloc(&m->kvp, m->max_t)) {
         kv_prefix_clear(&m->kvp);
     }
+    return 0;
 }
 
 /* ---- speculative decoding with prompt lookup (COLI_LOOKUP=1) ----------------
@@ -10116,6 +12197,15 @@ static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
      * (SPEC_RHO0 makes eight rows cost 4.5 steps: the drafts were cut at about four, 56 tok/s on code
      * against 65 at seven) */
     if (q36_df_on() && !sp->gate.off) sp->gate.since_plain = SPEC_REFRESH;
+    if (m->c.menger_q30p) {
+        /* B1.4: a verify's snapshot copies and history are outside
+         * the KV budget; the pilot decodes plainly. */
+        if (asked || sp->force)
+            fprintf(stderr, "[menger] speculative drafts are off "
+                    "in the pilot (snapshot copies are outside the "
+                    "KV budget)\n");
+        sp->lookup = 0; sp->force = 0;
+    }
     int tier_off = (qt_ready() || m->dn_dev) && !q36_cuda_tier_drafts(m);
     if (sp->lookup && (tier_off || g_cache_route || qq_active())) {
         static int said;
@@ -10129,7 +12219,8 @@ static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
     }
     /* the MTP head (Q36_MTP) drafts under the same conditions as prompt lookup */
     sp->mtp_force = q36_spec_force_mode(getenv("Q36_MTP_FORCE"), &sp->mtp_force_row);
-    sp->mtp = (g_q36_mtp.on || q36_df_on()) && !(tier_off || g_cache_route || qq_active());
+    sp->mtp = !m->c.menger_q30p && (g_q36_mtp.on || q36_df_on()) &&
+              !(tier_off || g_cache_route || qq_active());
     /* one draft by default: deeper ones measured slower here (each costs a head row on
      * the CPU and a verify row, more than their acceptance returns); "auto": the gate.
      * DFlash2's drafter: its whole block (one pass makes every draft) */
@@ -10500,19 +12591,49 @@ static void q36_spec_report(const Q36Spec *sp, const char *scope) {
 
 static Q36Spec g_q36_run_spec;   /* generate()'s, reported by main() */
 
+/* Malformed-reference guard, before any forward: a token id outside
+ * [0, vocab) must refuse by name here, not index the embedding (or
+ * the NLL row) out of bounds inside step(). 1 when every id fits. */
+static int q36_ids_valid(const int *ids, int n, int vocab,
+                         const char *what) {
+    if (!ids || n < 1 || vocab < 1) {
+        fprintf(stderr, "[ref] %s: %d tokens -- refusing before "
+                "forward\n", what, n);
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+        if (ids[i] < 0 || ids[i] >= vocab) {
+            fprintf(stderr, "[ref] %s[%d] = %d is outside the "
+                    "vocabulary 0..%d -- refusing before forward\n",
+                    what, i, ids[i], vocab - 1);
+            return 0;
+        }
+    return 1;
+}
+
 static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     Cfg *c = &m->c;
+    if (!out || n_new < 1 || !q36_ids_valid(prompt, np, c->vocab,
+                                            "prompt_ids")) {
+        if (n_new < 1)
+            fprintf(stderr, "[ref] %d new tokens to generate -- "
+                    "refusing before forward\n", n_new);
+        exit(1);
+    }
     /* Same ceiling serve_one() enforces. Past max_position_embeddings the RoPE
      * positions leave the range the model was trained on, so this is a
      * correctness limit, not just a memory one. */
-    if (np + n_new > QWEN36_ATTN_MAX_CTX) {
-        fprintf(stderr, "[ctx] prompt %d + %d new exceeds the %d-token ceiling\n",
-                np, n_new, QWEN36_ATTN_MAX_CTX);
+    if ((int64_t)np + n_new > QWEN36_ATTN_MAX_CTX ||
+        (m->c.menger_q30p && !menger_context_ok((int64_t)np + n_new))) {
+        fprintf(stderr, "[ctx] prompt %d + %d new exceeds the %d-token ceiling%s\n",
+                np, n_new,
+                m->c.menger_q30p ? MENGER_CTX_MAX : QWEN36_ATTN_MAX_CTX,
+                m->c.menger_q30p ? " (Menger pilot; no silent truncation)" : "");
         exit(1);
     }
     m->max_t = np + n_new;
     reset_recurrent(m);
-    ensure_kv(m);
+    if (ensure_kv(m)) exit(1);   /* refusal already named on stderr */
     m->kv_len = 0;
     for (int i = 0; i < np; i++) out[i] = prompt[i];
 #ifdef COLI_CUDA
@@ -10543,14 +12664,23 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
 
 static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out) {
     Cfg *c = &m->c;
-    if (nfull > QWEN36_ATTN_MAX_CTX) {
-        fprintf(stderr, "[ctx] %d tokens exceed the %d-token ceiling\n",
-                nfull, QWEN36_ATTN_MAX_CTX);
+    if (!nll_out || np < 1 || np >= nfull ||
+        !q36_ids_valid(full, nfull, c->vocab, "full_ids")) {
+        if (np < 1 || np >= nfull)
+            fprintf(stderr, "[ref] PPL prompt %d of %d tokens scores "
+                    "nothing -- refusing before forward\n", np, nfull);
+        return -1;
+    }
+    if (nfull > QWEN36_ATTN_MAX_CTX ||
+        (c->menger_q30p && !menger_context_ok(nfull))) {
+        fprintf(stderr, "[ctx] %d tokens exceed the %d-token ceiling%s\n",
+                nfull, c->menger_q30p ? MENGER_CTX_MAX : QWEN36_ATTN_MAX_CTX,
+                c->menger_q30p ? " (Menger pilot; no silent truncation)" : "");
         exit(1);
     }
     m->max_t = nfull;
     reset_recurrent(m);
-    ensure_kv(m);
+    if (ensure_kv(m)) return -1;
     m->kv_len = 0;
     double nll = 0; int scored = 0;
 #ifdef COLI_CUDA
@@ -10607,9 +12737,15 @@ static void tf_top5(int pos, const float *lo, int V, int expected, int got) {
  * prints a mismatched position's top five. Returns the exit status. */
 static int tf_run(Model *m, const int *full, int nfull, const int *tf, int ntf) {
     Cfg *c = &m->c; int V = c->vocab;
-    if (nfull > QWEN36_ATTN_MAX_CTX) {
-        fprintf(stderr, "[ctx] %d tokens exceed the %d-token ceiling\n", nfull, QWEN36_ATTN_MAX_CTX);
-        exit(1);
+    if (!q36_ids_valid(full, nfull, V, "full_ids") ||
+        (tf && !q36_ids_valid(tf, ntf, V, "tf_pred")))
+        return 1;
+    if (nfull > QWEN36_ATTN_MAX_CTX ||
+        (c->menger_q30p && !menger_context_ok(nfull))) {
+        fprintf(stderr, "[ctx] %d tokens exceed the %d-token ceiling%s\n", nfull,
+                c->menger_q30p ? MENGER_CTX_MAX : QWEN36_ATTN_MAX_CTX,
+                c->menger_q30p ? " (Menger pilot; no silent truncation)" : "");
+        return 1;
     }
     if (tf && ntf != nfull) {
         fprintf(stderr, "[tf] tf_pred has %d entries, full_ids %d: not the same sequence\n", ntf, nfull);
@@ -10628,7 +12764,7 @@ static int tf_run(Model *m, const int *full, int nfull, const int *tf, int ntf) 
     int dbg = tf && getenv("DEBUG_LOGITS") && *getenv("DEBUG_LOGITS");
     m->max_t = nfull;
     reset_recurrent(m);
-    ensure_kv(m);
+    if (ensure_kv(m)) return 1;
     m->kv_len = 0;
     int *pred = malloc((size_t)nfull * sizeof(int));
     if (!pred) { fprintf(stderr, "[tf] out of memory\n"); return 1; }
@@ -10672,7 +12808,30 @@ static int tf_run(Model *m, const int *full, int nfull, const int *tf, int ntf) 
 }
 
 static int *read_int_array(jval *o, const char *key, int *n_out) {
-    return json_read_int_array(o, key, n_out, 1, 0, INT_MIN);
+    return json_read_int_array(o, key, n_out, 1, 0, 0);
+}
+
+/* The first duplicated object key anywhere in a parsed reference,
+ * or NULL. json_get returns the first of a duplicate pair, so a
+ * ref carrying prompt_ids (or tf_pred, image, ...) twice would
+ * silently run on whichever came first while a reader of the file
+ * sees the other: ambiguous input is malformed input, refused by
+ * name before the model loads. Depth is the parser's own bound
+ * (J_MAX_DEPTH), so no accepted tree hides a duplicate below it. */
+static const char *q36_ref_dup_key(const jval *v, int depth) {
+    if (!v || depth > J_MAX_DEPTH) return NULL;
+    if (v->t == J_OBJ) {
+        for (int i = 0; i < v->len; i++)
+            for (int j = i + 1; j < v->len; j++)
+                if (!strcmp(v->keys[i], v->keys[j]))
+                    return v->keys[i];
+    }
+    if (v->t == J_OBJ || v->t == J_ARR)
+        for (int i = 0; i < v->len; i++) {
+            const char *dup = q36_ref_dup_key(v->kids[i], depth + 1);
+            if (dup) return dup;
+        }
+    return NULL;
 }
 
 #ifndef QWEN36_NO_MAIN
@@ -11062,7 +13221,7 @@ static void q36_rewind(Model *m, int len) {
 }
 
 #ifdef COLI_CUDA
-static void q36cc_reserve_prompt_cache(Model *m, int need, int max_ctx) {
+static int q36cc_reserve_prompt_cache(Model *m, int need, int max_ctx) {
     Q36CChain *ch = g_cuda_chain ? q36cc_of(m) : NULL;
     m->max_t = need;
     if (q36cc_prompt_cache_enabled(ch) && need > m->kv_cap) {
@@ -11071,7 +13230,7 @@ static void q36cc_reserve_prompt_cache(Model *m, int need, int max_ctx) {
         if (cap < need) cap = ((need + (need / 8 > 1024 ? need / 8 : 1024) + 1023) / 1024) * 1024;
         m->max_t = cap > max_ctx ? max_ctx : cap;
     }
-    ensure_kv(m);
+    return ensure_kv(m);
 }
 
 static int q36cc_reuses_live_prefix(Model *m, const int *ids, int np) {
@@ -11134,6 +13293,27 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     }
 #endif
     int max_ctx = qwen36_max_ctx();
+    if (m->c.menger_q30p) {
+        /* B1.4: the pilot ceiling refuses, it never clamps. Prompt
+         * + requested generation past the ceiling is a clean
+         * CONTEXT_EXCEEDED -- logprobs requests included: they
+         * still generate max_tok tokens here, so exempting them
+         * (total = np) let the budget clamp below silently shrink
+         * the request instead of refusing it. The gateway retries
+         * a default-sized request at the room this frame names.
+         * The KV budget is checked before ACCEPT so an
+         * over-budget context is an ERROR, not an OOM. */
+        int64_t total = (int64_t)np + q->max_tok;
+        if (np < 1 || total > max_ctx) {
+            printf("ERROR %s CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d\n",q->id,np,q->max_tok,max_ctx);
+            fflush(stdout); free(ids); return 0;
+        }
+        char budget_err[512];
+        if (menger_kv_precheck(m, 0, budget_err, sizeof budget_err)) {
+            printf("ERROR %s KV_BUDGET_EXCEEDED %s\n", q->id, budget_err);
+            fflush(stdout); free(ids); return 0;
+        }
+    }
     int budget = qwen36_serve_budget(np, q->max_tok, max_ctx, q->logprobs > 0);
     if(budget < 0){
         printf("ERROR %s CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d\n",q->id,np,q->max_tok,max_ctx);
@@ -11160,10 +13340,16 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     else {
         int direct = select_live_cache && q36cc_reuses_live_prefix(m, ids, np) ? m->kv_len : 0;
         q36cc_begin_request(request_chain, direct, np - direct, direct != 0);
-        q36cc_reserve_prompt_cache(m, need, max_ctx);
+        if (q36cc_reserve_prompt_cache(m, need, max_ctx)) {
+            printf("ERROR %s KV_ALLOC_FAILED\n", q->id);
+            fflush(stdout); free(ids); return 0;
+        }
     }
 #else
-    ensure_kv(m);
+    if (ensure_kv(m)) {
+        printf("ERROR %s KV_ALLOC_FAILED\n", q->id);
+        fflush(stdout); free(ids); return 0;
+    }
 #endif
     /* A chat client resends the whole transcript every turn. If this prompt
      * begins with the ids the current state was built from, that state already
@@ -11262,7 +13448,10 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     int reused_tokens = !reuse && !g_pin_use_logit ? rewind : reuse;
     q36cc_begin_request(request_chain, reused_tokens, np - reused_tokens, select_live_cache);
     if (defer_cache_growth) {
-        q36cc_reserve_prompt_cache(m, need, max_ctx);
+        if (q36cc_reserve_prompt_cache(m, need, max_ctx)) {
+            printf("ERROR %s KV_ALLOC_FAILED\n", q->id);
+            fflush(stdout); free(ids); return 0;
+        }
         if (reused_tokens > m->kvp.len) {
             reuse = rewind = g_pin_use_logit = 0; pes_logit = NULL;
             q36cc_begin_request(request_chain, 0, np, 0);
@@ -11606,6 +13795,15 @@ static int q36_clef_decide(Model *m, const DecideRecord *rec, DecideAnswer *answ
                            "set by Q36_MAXT (Clef itself reads up to %d; unset, the context is that)",
                            n, max_ctx, g_clef_max_len);
     }
+    if (c->menger_q30p) {
+        /* B1.4: decide's hidden-state workspace is outside the KV
+         * budget and a Q30P directory carries no Clef head; refuse
+         * by name instead of allocating unbudgeted. */
+        clef_input_free(&in);
+        return decide_fail(err, cap, "[menger] decide is off in "
+                           "the pilot (its workspace is outside "
+                           "the KV budget)");
+    }
     float *hidden = (float *)malloc((size_t)in.n * c->hidden * sizeof(float));
     double **logits = (double **)calloc((size_t)in.n_q, sizeof(double *));
     int ok = hidden && logits;
@@ -11617,7 +13815,7 @@ static int q36_clef_decide(Model *m, const DecideRecord *rec, DecideAnswer *answ
          * by step(), so the next chat turn or snapshot checks them as usual */
         q36_vision_detach(m);
         m->max_t = in.n;
-        ensure_kv(m);
+        if (ensure_kv(m)) ok = 0, snprintf(err, cap, "KV allocation refused");
         reset_recurrent(m);
         m->kv_len = 0;
         m->first_step = 1;
@@ -11853,7 +14051,18 @@ static void q36_mux_bind(Model *m, int slot){
 /* The whole context's KV for every slot, before READY: slot 0 is the Model's own. */
 static int q36_mux_alloc(Model *m){
     int n = g_q36_mux_slots;
-    m->max_t = qwen36_max_ctx(); ensure_kv(m);
+    if (m->c.menger_q30p) {
+        /* B1.4: all slots priced together before any allocation,
+         * so an over-budget KV_SLOTS refuses cleanly at startup
+         * instead of dying inside ensure_kv. */
+        char budget_err[512];
+        if (menger_kv_precheck(m, n - 1, budget_err, sizeof budget_err)) {
+            fprintf(stderr, "%s\n", budget_err);
+            return 0;
+        }
+    }
+    m->max_t = qwen36_max_ctx();
+    if (ensure_kv(m)) return 0;
     g_q36_mux_seq = calloc((size_t)n, sizeof *g_q36_mux_seq);
     if (!g_q36_mux_seq || !m->K) return 0;
     for (int i = 1; i < n; i++) if (!q36_seq_alloc(m, &g_q36_mux_seq[i])) return 0;
@@ -12487,6 +14696,7 @@ static size_t q36_kv_later(Model *m) {
 }
 static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int4, int expert_mixed) {
     Cfg *c = &m->c;
+    if (c->menger_q30p) return;   /* B1: Vulkan expert tier off for Q30P */
     if (!g_vk_ready || c->n_experts == 0 || qq_active()) return;
     if (qt_ready()) { fprintf(stderr, "[VK] tier qwen36: the CUDA expert tier is on and wins; the Vulkan tier stays off\n"); return; }
     const char *on = getenv("COLI_VK_TIER");
@@ -12611,6 +14821,43 @@ int main(int argc, char **argv) {
     const char *snap = getenv("SNAP");
     if (!snap || !*snap) snap = getenv("COLI_MODEL");   /* the launcher's name for it, as colibri.c takes it */
     if (!snap || !*snap) { coli_print_launcher_help("Qwen3.6", "SNAP=<model directory> ./qwen36 ..."); return 1; }
+    /* A Menger directory (manifest.json + nonexpert.safetensors) must
+     * never be steered onto the GGUF path by a gguf.json dropped
+     * beside them: that branch runs before load_cfg's detection and
+     * the identity gate would never execute. Refuse loudly here,
+     * before gguf.json is even parsed. COLI_MENGER=0 is the explicit
+     * force-off (container/GGUF interpretation, unchanged); any
+     * other COLI_MENGER value keeps Menger detection on, and an
+     * invalid one is refused by load_cfg as before. */
+    const char *coli_menger_env = getenv("COLI_MENGER");
+    int menger_dir = !(coli_menger_env && !strcmp(coli_menger_env, "0")) &&
+                     menger_q30_detect(snap);
+    /* B1.4: mode known before the banner prints the context
+     * ceiling and before any pool starts; budget env validated
+     * here, the OpenMP team clamped to available parallelism. */
+    g_menger_q30p_mode = menger_dir;
+    if (menger_dir) {
+        char budget_err[512];
+        if (menger_env_refusal(budget_err, sizeof budget_err)) {
+            fprintf(stderr, "%s\n", budget_err);
+            return 1;
+        }
+        menger_clamp_omp();
+    }
+    if (menger_dir) {
+        char gj[4096];
+        struct stat gj_st;
+        if (snprintf(gj, sizeof gj, "%s/gguf.json", snap) < (int)sizeof gj &&
+            stat(gj, &gj_st) == 0) {
+            fprintf(stderr, "[menger] %s beside manifest.json/"
+                            "nonexpert.safetensors would steer the open "
+                            "onto the GGUF path and skip the cache-"
+                            "identity gate -- refusing (remove gguf.json, "
+                            "or COLI_MENGER=0 forces the GGUF/container "
+                            "interpretation)\n", gj);
+            return 1;
+        }
+    }
     static char gguf_path[4096], mmproj_path[4096], mtp_path[4096]; int gguf_dir = 0;
     {   /* a model directory made by tools/gguf_import.py: gguf.json names the file */
         char gj[4096]; snprintf(gj, sizeof gj, "%s/gguf.json", snap);
@@ -12770,6 +15017,7 @@ int main(int argc, char **argv) {
     if (rplen>=5 && strcmp(refpath+rplen-5, ".json")==0) is_ref = 1;
 
     int *prompt=NULL, *full=NULL, *out=NULL;
+    int *tf_pred=NULL, ntf_pred=0;   /* parsed+validated with the ref */
     int np=0, nfull=0, n_new=0;
     char *buf=NULL, *arena=NULL;
     /* serve mode gets its prompts over the wire: skip the argv prompt file
@@ -12789,13 +15037,24 @@ int main(int argc, char **argv) {
     }
     if (getenv("CLEF_RECORDS") || getenv("CLEF_TOKENIZE")) serve_mode = 1;   /* Clef's test modes: no prompt */
 
-    /* load tokenizer early so text-prompt mode can encode before model_init */
+    /* load tokenizer early so text-prompt mode can encode before model_init.
+     * Menger: the identity binds SNAP/tokenizer.json, so a TOK/argv
+     * override would encode/decode with a tokenizer the identity
+     * never hashed — refuse it, and load the bound file under the
+     * identity caps/budgets (load_tokenizer's menger mode). */
     {
         const char *tokpath = getenv("TOK");
-        if (tokpath && *tokpath) load_tokenizer(tokpath);
-        else if (argc > 4 && argv[4] && *argv[4]) load_tokenizer(argv[4]);
+        if (menger_dir && ((tokpath && *tokpath) ||
+                           (argc > 4 && argv[4] && *argv[4]))) {
+            fprintf(stderr, "[menger] TOK/argv tokenizer override is not "
+                            "bound by the cache identity -- refusing "
+                            "(the identity binds %s/tokenizer.json)\n", snap);
+            return 1;
+        }
+        if (tokpath && *tokpath) load_tokenizer(tokpath, 0);
+        else if (argc > 4 && argv[4] && *argv[4]) load_tokenizer(argv[4], 0);
         else if (g_gguf && !gguf_dir) load_tokenizer_gguf(&g_gg);
-        else { char tpb[2048]; snprintf(tpb,sizeof tpb,"%s/tokenizer.json",snap); load_tokenizer(tpb); }
+        else { char tpb[2048]; snprintf(tpb,sizeof tpb,"%s/tokenizer.json",snap); load_tokenizer(tpb, menger_dir); }
         /* Clef: its requests are rendered into prompts, and the ids must be the
          * reference tokenizer's (see g_tok_exact) */
         if (q36_has_clef_head(snap)) g_tok_exact = 1;
@@ -12804,14 +15063,71 @@ int main(int argc, char **argv) {
     if (serve_mode) {
         /* no argv prompt to load */
     } else if (is_ref) {
+        /* A malformed reference refuses here, before the model
+         * loads and long before any forward: unreadable/short
+         * file, unparseable or trailing-garbage JSON, a non-object
+         * root, empty/short arrays, or a prompt that is not the
+         * full sequence's prefix. Token range against the vocab
+         * is generate/tf's guard (the vocab is the model's). */
         FILE *f = fopen(refpath, "rb"); if (!f) { perror(refpath); return 1; }
-        fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
-        buf=malloc(n+1); if (fread(buf,1,n,f)!=(size_t)n) {} buf[n]=0; fclose(f);
-        jval *ref = json_parse(buf, &arena);
+        if (fseek(f,0,SEEK_END)) { perror(refpath); fclose(f); return 1; }
+        long n=ftell(f);
+        if (n < 2 || fseek(f,0,SEEK_SET)) {
+            fprintf(stderr, "[ref] %s: %ld bytes is not a reference\n",
+                    refpath, n);
+            fclose(f); return 1;
+        }
+        buf=malloc((size_t)n+1);
+        if (!buf || fread(buf,1,(size_t)n,f)!=(size_t)n) {
+            fprintf(stderr, "[ref] %s: short read -- refusing\n", refpath);
+            fclose(f); return 1;
+        }
+        buf[n]=0; fclose(f);
+        jval *ref = json_parse_checked(buf);
+        if (!ref || ref->t != J_OBJ) {
+            fprintf(stderr, "[ref] %s is not a JSON object -- "
+                    "refusing before forward\n", refpath);
+            return 1;
+        }
         ref_root = ref;
-        ref_image = ref ? json_get(ref, "image") : NULL;
+        /* A duplicated key anywhere in the reference is ambiguous
+         * (json_get would silently take the first): refuse it by
+         * name, like every other malformed shape below. */
+        const char *dup_key = q36_ref_dup_key(ref, 0);
+        if (dup_key) {
+            fprintf(stderr, "[ref] %s carries the key \"%s\" more "
+                    "than once -- refusing before forward\n",
+                    refpath, dup_key);
+            return 1;
+        }
+        ref_image = json_get(ref, "image");
+        /* read_int_array refuses (exit 1, named) a missing or
+         * non-array field and any element that is not an exact
+         * integer -- float, string, bool, null alike. */
         prompt = read_int_array(ref,"prompt_ids",&np);
         full   = read_int_array(ref,"full_ids",&nfull);
+        if (np < 1 || nfull < np ||
+            memcmp(prompt, full, (size_t)np * sizeof(int)) != 0) {
+            fprintf(stderr, "[ref] prompt_ids (%d) must be a "
+                    "non-empty prefix of full_ids (%d) -- refusing "
+                    "before forward\n", np, nfull);
+            return 1;
+        }
+        /* tf_pred, when present, is validated with the rest of
+         * the reference -- shape, element type and length against
+         * full_ids -- before the model loads, not only on the TF
+         * path after it. Its ids against the vocab stay tf_run's
+         * guard (the vocab is the model's). */
+        if (json_get(ref, "tf_pred")) {
+            tf_pred = read_int_array(ref, "tf_pred", &ntf_pred);
+            if (ntf_pred != nfull) {
+                fprintf(stderr, "[ref] tf_pred has %d entries, "
+                        "full_ids %d: not the same sequence -- "
+                        "refusing before forward\n",
+                        ntf_pred, nfull);
+                return 1;
+            }
+        }
         n_new  = nfull - np;
     } else {
         /* text-prompt mode: read file as raw text, encode in C */
@@ -12863,7 +15179,8 @@ int main(int argc, char **argv) {
 #ifdef COLI_VULKAN
     /* After the weights: the dense matrices upload at their first matmul_d.
      * No device (or COLI_VULKAN unset) leaves g_vk_ready 0, the CPU path. */
-    g_vk_ready = coli_vk_init_env_tier("qwen36", vkt_wanted() && m.c.n_experts > 0 && !qq_active());
+    /* Menger B1 is the CPU reference path: no Vulkan tier/chain. */
+    g_vk_ready = coli_vk_init_env_tier("qwen36", vkt_wanted() && m.c.n_experts > 0 && !qq_active() && !m.c.menger_q30p);
     g_vk_dense = coli_vk_dense();   /* COLI_VK_DENSE; unset, off on a device sharing the CPU's RAM with the tier on */
     /* COLI_VK_CHAIN: every layer's dense chain on the device (qwen36_chain.h); the
      * CUDA expert tier and a qpack container keep it off, as they keep the tier off */
@@ -12924,6 +15241,11 @@ int main(int argc, char **argv) {
      * reference elsewhere).  A mismatched or unsupported container is a
      * refusal, not a silent fallback to the snapshot experts. */
     const char *qq_dir = getenv("QWEN36_QPACK");
+    if (qq_dir && *qq_dir && m.c.menger_q30p) {
+        fprintf(stderr, "[menger] QWEN36_QPACK and a Q30P directory both "
+                        "claim the routed experts -- refusing\n");
+        return 1;
+    }
     if (qq_dir && *qq_dir) {
         char qq_err[256];
 #ifdef COLI_METAL
@@ -12983,16 +15305,30 @@ int main(int argc, char **argv) {
             snprintf(probe, sizeof(probe), "model.layers.%d.mlp.experts.0.merged_weight", m.active_of[l]);
             pt = st_find(&m.S, probe);
         }
-        if (g_gguf) expert_is_int4 = 0;
+        if (m.c.menger_q30p && pt) {
+            /* Hybrid directory: Q30P packages AND container experts in
+             * nonexpert.safetensors both claim the routed experts. The
+             * mixed-size probe below would set expert_mixed and make
+             * matmul_qd read Q30P down scales in the mixed layout --
+             * silent wrong math. Force expert_mixed off and refuse. */
+            expert_mixed = 0;
+            fprintf(stderr, "[menger] hybrid directory: nonexpert.safetensors "
+                            "also carries %s (merged_weight, %lld bytes) beside "
+                            "the Q30P packages; expert_mixed forced 0 -- "
+                            "refusing\n", probe, (long long)pt->nbytes);
+            return 1;
+        }
+        if (g_gguf || m.c.menger_q30p) { expert_is_int4 = 0; expert_mixed = 0; }   /* Q30P: int8 slots, no tier, never mixed */
         int64_t want = 2*(int64_t)m.c.inter*q36_eh(&m.c) + (int64_t)q36_eh(&m.c)*m.c.inter;
         if (pt && pt->nbytes == want) expert_is_int4 = 0;   /* int8: un byte per elemento */
         /* mixed (convert_qwen36.py --down-bits): int4 gate/up + int8 down = 2/3 of int8 */
-        if (pt && pt->nbytes == want * 2 / 3) { expert_is_int4 = 0; expert_mixed = 1; }
+        if (!m.c.menger_q30p && pt && pt->nbytes == want * 2 / 3) { expert_is_int4 = 0; expert_mixed = 1; }
     }
     /* Una riga, sempre: e' l'unico modo di verificare il probe dall'esterno
      * (CI sul container tiny int8, #1331) senza una scheda. */
     fprintf(stderr, "[qwen36] expert format on disk: %s\n",
             g_gguf ? "GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)"
+            : m.c.menger_q30p ? "Menger Q30P bitplanes (int8 slots gs=128; xf/CUDA/Vulkan expert tiers off)"
             : m.c.n_experts == 0 ? "none (dense model: every layer's MLP is resident)"
             : expert_mixed ? "int4 gate/up + int8 down (mixed; experts on the CPU, the VRAM tier takes the trunk only)"
                          : expert_is_int4 ? "int4 packed (tier fmt=4)" : "int8 (tier fmt=1)");
@@ -13075,7 +15411,7 @@ int main(int argc, char **argv) {
      * its trunk alone (-1), which the CUDA chain runs whole */
     if (gguf_tier || (!qq_active() && !g_gguf && m.c.n_experts > 0 &&
         qt_init(m.c.n_layers, m.c.n_experts, q36_eh(&m.c), m.c.inter, cap, m.c.topk,
-                m.c.expert_gs, expert_mixed ? -1 : expert_is_int4)) ||
+                m.c.expert_gs, (expert_mixed || m.c.menger_q30p) ? -1 : expert_is_int4)) ||
         (!qq_active() && m.c.n_experts == 0 && qt_init(m.c.n_layers, 0, m.c.hidden, 0, 1, 1, 0, -1))) {
         fprintf(stderr, qt_experts_on() ? "[gpu] MoE experts -> CUDA VRAM tier\n"
                                         : "[gpu] dense trunk -> CUDA (the routed experts stay on the CPU)\n");
@@ -13253,6 +15589,14 @@ int main(int argc, char **argv) {
 #endif
         if (!dev && !QWEN_GRAPH(&m)) q36_trunk_q8_interleave(&m);   /* the Metal graph reads the rows as they are */
     }
+    /* The reference's ids against the model's vocab, before any
+     * forward (generate validates the prompt again; full_ids is
+     * main's to check -- an out-of-vocab continuation must refuse,
+     * not merely mismatch). */
+    if (is_ref && !serve_mode &&
+        (!q36_ids_valid(prompt, np, m.c.vocab, "prompt_ids") ||
+                   !q36_ids_valid(full, nfull, m.c.vocab, "full_ids")))
+        return 1;
     /* coli serve mode: speak the gateway wire protocol instead of argv
      * generation. AFTER the tier init: serve sessions ride the VRAM experts
      * exactly like argv runs, and serve_loop never returns. */
@@ -13268,10 +15612,9 @@ int main(int argc, char **argv) {
     }
 
     if (is_ref && getenv("TF") && *getenv("TF")) {
-        /* teacher forcing: every position's argmax against the reference's tf_pred */
-        int ntf = 0; int *tf = NULL;
-        if (ref_root && json_get(ref_root, "tf_pred")) tf = read_int_array(ref_root, "tf_pred", &ntf);
-        int rc = tf_run(&m, full, nfull, tf, ntf);
+        /* teacher forcing: every position's argmax against the reference's tf_pred
+         * (parsed and length-checked with the ref, before the model loaded) */
+        int rc = tf_run(&m, full, nfull, tf_pred, ntf_pred);
         dump_close(m.c.vocab);
         double tot = m.hits + m.miss;
         printf("Expert cache hit rate: %.1f%% (hit=%llu miss=%llu)\n", tot?100.0*m.hits/tot:0.0,
@@ -13286,12 +15629,13 @@ int main(int argc, char **argv) {
         q36c_report(&m);
         vk_tier_turn(&m, "run");
 #endif
-        free(tf); free(buf); free(arena); return rc;
+        free(tf_pred); free(buf); free(arena); return rc;
     }
 
     if (is_ref && getenv("PPL") && atoi(getenv("PPL")) == 1) {
         double nll; double t = now_s();
         int scored = tf_nll(&m, full, nfull, np, &nll);
+        if (scored < 0) return 1;   /* refusal already named */
         double dt = now_s() - t;
         double tot = m.hits + m.miss;
         printf("TF-NLL: %.6f nats/token over %d tokens | ppl = %.4f\n", nll, scored, exp(nll));
@@ -13310,7 +15654,13 @@ int main(int argc, char **argv) {
         free(buf); free(arena); return 0;
     }
 
-    out = malloc((np + n_new) * sizeof(int));
+    if (np < 1 || n_new < 1 ||
+        (int64_t)np + n_new > (int64_t)(SIZE_MAX / sizeof(int)) ||
+        !(out = malloc((size_t)(np + n_new) * sizeof(int)))) {
+        fprintf(stderr, "[ref] prompt %d + %d new cannot run -- "
+                "refusing before forward\n", np, n_new);
+        return 1;
+    }
     /* timing + OpenAI id setup (before generation) */
     g_ttft = -1; g_gen_t0 = now_s();
     if (g_openai){
@@ -13355,7 +15705,12 @@ int main(int argc, char **argv) {
         stream_flush(); fprintf(stderr, "\n");
     } else {
         fprintf(stderr, "\nGenerated (%d new tokens):\n", n_new);
-        if (g_tok) { fprintf(stderr, "Text      : "); print_decoded(out, np, np+n_new); fprintf(stderr, "\n"); }
+        /* B2.1 smallfix: the label goes to stderr, so the text must too.
+         * print_decoded wrote to stdout, which left "Text :" empty in
+         * every stderr log (B1.5: correct argmax, empty text) whenever
+         * stdout was captured separately. Streaming is untouched:
+         * streamed tokens still go to stdout as they are produced. */
+        if (g_tok) { fprintf(stderr, "Text      : "); print_decoded_to(stderr, out, np, np+n_new); fprintf(stderr, "\n"); }
         else { fprintf(stderr, "Ids       : "); for (int i=np;i<np+n_new;i++) fprintf(stderr, "%d ", out[i]); fprintf(stderr, "\n"); }
     }
     }
@@ -13419,6 +15774,7 @@ typedef struct {
     void **K, **V;   /* q36_kv_es() bytes an element */
     float **DN_rec, **DN_conv;
     uint32_t context_tokens, position;
+    uint64_t menger_kv_bytes;   /* B1.4 budget reservation held */
 } Qwen36SegmentSession;
 
 static void qwen36_segment_layer_free(Layer *layer) {
@@ -13451,13 +15807,21 @@ static void qwen36_segment_model_destroy(Qwen36SegmentEngine *engine) {
         free(cache->slot_by_expert); free(cache->slots);
     }
     free(model->attn_sc);
+    if (model->menger_kv_bytes) {
+        menger_kv_release(model->menger_kv_bytes);
+        model->menger_kv_bytes = 0;
+    }
     free(model->attn_sc_grp); model->attn_sc_grp = NULL; model->attn_sc_grp_cap = 0;
     free(model->seen); free(model->is_queued); free(model->is_pinned);
     free(model->momentum_logits); free(model->freq);
     free(model->DN_conv); free(model->DN_rec); free(model->dn_dev_fresh); free(model->dn_host_stale);
     free(model->cache); free(model->active_of); free(model->L);
     free(model->c.is_attn);
+    free(model->menger_dir); model->menger_dir = NULL;
     st_destroy(&model->S);
+    if (model->c.menger_q30p && g_menger_live_models > 0 &&
+        --g_menger_live_models == 0)
+        g_menger_q30p_mode = 0;   /* the last Menger model is gone */
 }
 
 static int qwen36_segment_engine_open(
@@ -13474,12 +15838,37 @@ static int qwen36_segment_engine_open(
     if (options->context_tokens > QWEN36_ATTN_MAX_CTX)
         return coli_segment_adapter_error(error, error_size,
                                            "Qwen3.6 Segment context exceeds model limit");
+    {
+        char refusal[512];
+        if (menger_adapter_refusal(options->model_dir, 0,
+                                   refusal, sizeof(refusal)))
+            return coli_segment_adapter_error(error, error_size, refusal);
+    }
+    /* B1.4: a Menger segment's context is at most the pilot
+     * ceiling, refused before the model (or any scratch) loads. */
+    {
+        const char *me = getenv("COLI_MENGER");
+        if (!(me && !strcmp(me, "0")) &&
+            menger_q30_detect(options->model_dir) &&
+            !menger_context_ok(options->context_tokens))
+            return coli_segment_adapter_error(
+                error, error_size,
+                "[menger] Segment context exceeds the pilot ceiling "
+                "of 1024 tokens -- refusing (no silent truncation)");
+    }
     Cfg config;
     memset(&config, 0, sizeof(config));
-    load_cfg(&config, options->model_dir);
-    int configured_layers = config.n_layers;
-    load_meta(&config, options->model_dir);
-    validate_cfg(&config, configured_layers);
+    int configured_layers = 0;
+    {
+        char cfg_err[1024];
+        if (q36_cfg_load_guarded(&config, options->model_dir,
+                                 &configured_layers,
+                                 cfg_err, sizeof(cfg_err)) != 0) {
+            free(config.is_attn); free(config.win_layer);
+            free(config.nope_layer); free(config.dense_layer);
+            return coli_segment_adapter_error(error, error_size, cfg_err);
+        }
+    }
     if (options->layer_end > (uint32_t)config.n_layers) {
         free(config.is_attn);
         return coli_segment_adapter_error(error, error_size,
@@ -13514,8 +15903,24 @@ static int qwen36_segment_engine_open(
                                            "cannot initialize Qwen3.6 Segment lock");
     }
     free(config.is_attn);
-    model_init_range(&engine->model, options->model_dir, cap, 8,
-                     (int)options->layer_begin, (int)options->layer_end, 0, 0);
+    {
+        char menger_err[1024];
+        if (model_init_range(&engine->model, options->model_dir, cap, 8,
+                             (int)options->layer_begin,
+                             (int)options->layer_end, 0, 0,
+                             menger_err, sizeof(menger_err)) != 0) {
+            /* Menger identity/env refusal: error return, host alive.
+             * Free exactly what the partial build allocated. */
+            free(engine->model.c.is_attn);
+            free(engine->model.menger_dir);
+            free(engine->model.active_of);
+            st_destroy(&engine->model.S);
+            pthread_mutex_destroy(&engine->run_lock);
+            free(engine);
+            return coli_segment_adapter_error(error, error_size,
+                                              menger_err);
+        }
+    }
     engine->model.quant_bits = container_layer_is_int4(
         &engine->model, (int)options->layer_begin) ? 4 : 8;
     free(engine->model.DN_rec); free(engine->model.DN_conv); free(engine->model.dn_dev_fresh); free(engine->model.dn_host_stale);
@@ -13527,6 +15932,9 @@ static int qwen36_segment_engine_open(
 #ifdef _OPENMP
     engine->model.attn_sc_thr = omp_get_max_threads();
     if (engine->model.attn_sc_thr < 1) engine->model.attn_sc_thr = 1;
+    if (engine->model.c.menger_q30p &&
+        engine->model.attn_sc_thr > menger_thread_cap())
+        engine->model.attn_sc_thr = menger_thread_cap();
 #endif
     size_t scratch_cells;
     if (coli_segment_size_mul((size_t)engine->model.attn_sc_thr,
@@ -13536,12 +15944,71 @@ static int qwen36_segment_engine_open(
         return coli_segment_adapter_error(error, error_size,
                                            "Qwen3.6 attention scratch overflows");
     }
+    if (engine->model.c.menger_q30p) {
+        /* B1.4: the score scratch is budget-reserved like the KV
+         * it serves, grouped rows at the exact stride included;
+         * sessions reserve their own KV at create. */
+        char budget_err[512];
+        int gq = engine->model.c.kv_heads > 0
+                     ? engine->model.c.q_heads /
+                           engine->model.c.kv_heads : 1;
+        if (gq < 1) gq = 1;
+        uint64_t scratch = menger_scratch_bytes(
+            engine->model.attn_sc_thr, gq,
+            (int)options->context_tokens);
+        if (!scratch) {
+            qwen36_segment_model_destroy(engine);
+            pthread_mutex_destroy(&engine->run_lock); free(engine);
+            return coli_segment_adapter_error(
+                error, error_size,
+                "[menger] attention scratch does not price");
+        }
+        if (menger_kv_reserve(scratch, budget_err, sizeof budget_err)) {
+            qwen36_segment_model_destroy(engine);
+            pthread_mutex_destroy(&engine->run_lock); free(engine);
+            return coli_segment_adapter_error(error, error_size,
+                                               budget_err);
+        }
+        engine->model.menger_kv_bytes = scratch;
+        fprintf(stderr, "[menger] Segment KV: %llu bytes/token "
+                "(layers %u..%u) x %u tokens, context ceiling %d\n",
+                (unsigned long long)menger_kv_per_token_range(
+                    &engine->model, (int)options->layer_begin,
+                    (int)options->layer_end),
+                options->layer_begin, options->layer_end,
+                options->context_tokens, MENGER_CTX_MAX);
+    }
     engine->model.attn_sc = calloc(scratch_cells, sizeof(float));
     if (!engine->model.attn_sc) {
         qwen36_segment_model_destroy(engine);
         pthread_mutex_destroy(&engine->run_lock); free(engine);
         return coli_segment_adapter_error(error, error_size,
                                            "out of memory for Qwen3.6 attention");
+    }
+    if (engine->model.c.menger_q30p) {
+        /* Preallocate the grouped scratch at its reserved size:
+         * attention never allocates inside a forward. */
+        int gq = engine->model.c.kv_heads > 0
+                     ? engine->model.c.q_heads /
+                           engine->model.c.kv_heads : 1;
+        if (gq < 1) gq = 1;
+        uint64_t cells;
+        if (menger_checked_mul((uint64_t)engine->model.attn_sc_thr,
+                               (uint64_t)gq, &cells) ||
+            menger_checked_mul(cells,
+                               (uint64_t)menger_sc_stride(
+                                   (int)options->context_tokens),
+                               &cells) ||
+            cells > INT64_MAX ||
+            !(engine->model.attn_sc_grp =
+                  coli_falloc_try((int64_t)cells))) {
+            qwen36_segment_model_destroy(engine);
+            pthread_mutex_destroy(&engine->run_lock); free(engine);
+            return coli_segment_adapter_error(
+                error, error_size,
+                "out of memory for Qwen3.6 grouped attention scratch");
+        }
+        engine->model.attn_sc_grp_cap = (size_t)cells;
     }
     engine->model.resident_mode = 0;
 
@@ -13563,7 +16030,8 @@ static int qwen36_segment_engine_open(
     capabilities->state_dtype = COLI_SEGMENT_DTYPE_F32;
     capabilities->state_width = (uint32_t)engine->model.c.hidden;
     capabilities->max_batch_rows = 128;
-    capabilities->max_context_tokens = QWEN36_ATTN_MAX_CTX;
+    capabilities->max_context_tokens = engine->model.c.menger_q30p
+        ? MENGER_CTX_MAX : QWEN36_ATTN_MAX_CTX;
     capabilities->num_layers = (uint32_t)engine->model.c.n_layers;
     *engine_impl = engine;
     return 0;
@@ -13585,12 +16053,36 @@ static int qwen36_segment_session_create(
         return coli_segment_adapter_error(error, error_size,
                                            "invalid Qwen3.6 Segment session");
     *session_impl = NULL;
+    if (engine->model.c.menger_q30p &&
+        (!menger_context_ok(options->context_tokens) ||
+         options->context_tokens > engine->context_tokens))
+        return coli_segment_adapter_error(
+            error, error_size,
+            "[menger] Segment session context exceeds the pilot "
+            "ceiling of 1024 tokens -- refusing (no silent "
+            "truncation)");
     Qwen36SegmentSession *session = calloc(1, sizeof(*session));
     if (!session)
         return coli_segment_adapter_error(error, error_size,
                                            "out of memory creating Qwen3.6 session");
     session->engine = engine;
     session->context_tokens = options->context_tokens;
+    if (engine->model.c.menger_q30p) {
+        /* B1.4: this session's KV (its layer range only) is
+         * budget-reserved before a byte is allocated. */
+        char budget_err[512];
+        session->menger_kv_bytes = menger_kv_state_bytes_range(
+            &engine->model, (int)options->context_tokens, 0,
+            (int)engine->layer_begin, (int)engine->layer_end);
+        if (!session->menger_kv_bytes ||
+            menger_kv_reserve(session->menger_kv_bytes, budget_err,
+                              sizeof budget_err)) {
+            const char *msg = session->menger_kv_bytes ? budget_err
+                : "[menger] KV geometry does not price -- refusing";
+            free(session);
+            return coli_segment_adapter_error(error, error_size, msg);
+        }
+    }
     int layers = engine->model.c.n_layers;
     session->K = calloc((size_t)layers, sizeof(*session->K));
     session->V = calloc((size_t)layers, sizeof(*session->V));
@@ -13635,7 +16127,10 @@ oom:
         free(session->DN_conv ? session->DN_conv[layer] : NULL);
     }
     free(session->K); free(session->V);
-    free(session->DN_rec); free(session->DN_conv); free(session);
+    free(session->DN_rec); free(session->DN_conv);
+    if (session->menger_kv_bytes)
+        menger_kv_release(session->menger_kv_bytes);
+    free(session);
     return coli_segment_adapter_error(error, error_size,
                                        "out of memory allocating Qwen3.6 state");
 }
@@ -13649,7 +16144,10 @@ static void qwen36_segment_session_destroy(void *session_impl) {
         free(session->DN_rec[layer]); free(session->DN_conv[layer]);
     }
     free(session->K); free(session->V);
-    free(session->DN_rec); free(session->DN_conv); free(session);
+    free(session->DN_rec); free(session->DN_conv);
+    if (session->menger_kv_bytes)
+        menger_kv_release(session->menger_kv_bytes);
+    free(session);
 }
 
 static int qwen36_segment_session_run(void *session_impl,
@@ -13825,6 +16323,7 @@ static void qwen36_edge_engine_destroy(void *engine_impl) {
     qw_free(&engine->model.lm_head);
     free(engine->model.final_norm);
     free(engine->model.c.is_attn);
+    free(engine->model.menger_dir); engine->model.menger_dir = NULL;
     st_destroy(&engine->model.S);
     qwen36_edge_tokenizer_destroy();
     free(engine);
@@ -13841,6 +16340,12 @@ static int qwen36_edge_engine_open(
         (options->backend_mask & ~COLI_EDGE_CAP_CPU))
         return coli_edge_adapter_error(error, error_size,
                                        "Qwen3.6 Edge supports CPU only");
+    {
+        char refusal[512];
+        if (menger_adapter_refusal(options->model_dir, 1,
+                                   refusal, sizeof(refusal)))
+            return coli_edge_adapter_error(error, error_size, refusal);
+    }
     /* qwen36.c's production tokenizer is process-global. The Edge runtime
      * makes that limitation explicit instead of silently cross-wiring two
      * model vocabularies in one process. Lumabri hosts one active model per
@@ -13852,10 +16357,20 @@ static int qwen36_edge_engine_open(
     if (!engine)
         return coli_edge_adapter_error(error, error_size,
                                        "out of memory opening Qwen3.6 Edge");
-    load_cfg(&engine->model.c, options->model_dir);
-    int config_layers = engine->model.c.n_layers;
-    load_meta(&engine->model.c, options->model_dir);
-    validate_cfg(&engine->model.c, config_layers);
+    int config_layers = 0;
+    {
+        char cfg_err[1024];
+        if (q36_cfg_load_guarded(&engine->model.c, options->model_dir,
+                                 &config_layers,
+                                 cfg_err, sizeof(cfg_err)) != 0) {
+            free(engine->model.c.win_layer);
+            free(engine->model.c.nope_layer);
+            free(engine->model.c.dense_layer);
+            qwen36_edge_engine_destroy(engine);
+            return coli_edge_adapter_error(error, error_size, cfg_err);
+        }
+    }
+    (void)config_layers;   /* validate_cfg already consumed it */
     st_init(&engine->model.S, options->model_dir);
     Cfg *config = &engine->model.c;
     engine->model.embed = load_t_n(
@@ -13873,7 +16388,7 @@ static int qwen36_edge_engine_open(
     char tokenizer_path[4096];
     snprintf(tokenizer_path, sizeof(tokenizer_path), "%s/tokenizer.json",
              options->model_dir);
-    load_tokenizer(tokenizer_path);
+    load_tokenizer(tokenizer_path, 0); /* Edge refuses Menger dirs above */
     if (!g_tok) {
         qwen36_edge_engine_destroy(engine);
         return coli_edge_adapter_error(error, error_size,

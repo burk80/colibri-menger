@@ -911,6 +911,7 @@ static int q36_mtp_auto(Model *m) {
     return (!path || !*path) && m->c.n_experts <= 0 && mt_has(m, "mtp.fc.weight");
 }
 static void q36_mtp_attach(Model *m) {
+    if (m->c.menger_q30p) return;   /* B1.4: the head's own KV is outside the pilot budget */
     const char *path = getenv("Q36_MTP");
     const int autod = q36_mtp_auto(m);
     if (g_q36_mtp.on || (!autod && (!path || strcmp(path, "1")))) return;

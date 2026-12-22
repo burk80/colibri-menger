@@ -43,13 +43,67 @@ patch (step C in the checklist).
 
 Living todo with done/why/evidence and gates: `CHECKLIST-MENGER.md`.
 
+## Step B1 (done 2026-12-22, Qwen3-MoE forward on Q30P experts)
+
+- B1.1/B1.2: `c/menger_q30_slot.h` + qwen36 wiring — manifest +
+  nonexpert detection, explicit meta guard (no DeltaNet defaults),
+  fixed level `COLI_MENGER_BITS` {0,2,4,6,8}, tiers/xf/graph off.
+- B1.3: `c/menger_q30_identity.h` — cache identity digest binding
+  repo/revision/format, manifest, nonexpert, config, meta,
+  generation_config, tokenizer, and tokenizer_config /
+  chat_template when present (the serve gateway picks its chat
+  renderer from those two; the engine itself never reads them, and
+  the gateway's read is capped at the identity cap); resident slots
+  stamped, lookup misses on another identity. Open verifies EVERY
+  package's `package_bytes` + `package_sha256` in parallel
+  (available parallelism = min(affinity, cgroup quota, online
+  CPUs); `COLI_MENGER_VERIFY_THREADS` may only lower it), the exact
+  layers x experts entry set, strict nonexpert header, and refuses
+  extra `*.safetensors` shards (incl. a file named exactly
+  `.safetensors`), `model.safetensors.index.json` overlays and a
+  `gguf.json` beside the manifest (main() refuses it before its
+  GGUF branch; `COLI_MENGER=0` remains the explicit force-off).
+  Everything parsed before the gate in Menger mode —
+  tokenizer/config/meta/generation_config — is byte-capped and
+  node/string/depth-budgeted (`json.h`), with tokenizer table/id
+  bounds, so a crafted file cannot amplify into RSS ahead of the
+  gate; a TOK/argv tokenizer override refuses (unbound). Segment /
+  Edge open returns identity and corrupt config/meta refusals as
+  errors instead of exiting (weight-load refusals deeper in
+  model_init_range remain exit(1)). Verification is at open only:
+  the directory must stay immutable while serving (ro mount); a
+  same-identity swap after open is the documented TOCTOU boundary.
+- Synthetic evidence: `c/tests/test_menger_q30_identity.c`,
+  `c/tests/test_menger_q30_engine.py` (26 tests incl. PILOT, serve
+  preload, byte-flip/entry-substitution/overlay/gguf.json refusals,
+  pre-gate amplification, container logits bit-identical),
+  `c/tests/test_menger_q30_segment.c` (resident stamp
+  miss/restamp/eviction, corrupt nonexpert/config/meta error
+  returns), `c/tests/test_menger_chat_template_cap.py`.
+  Real-model start cost is measured in B1.5.
+
+## Step B1.5 + B2.1 (2026-12-22)
+
+- B1.5: real Qwen3-30B-A3B on VM102 — identity verified 6144
+  packages / 29.9 GB in 17.6-25.6 s (16 threads), greedy q8 sane,
+  teacher-forcing KL q4 0.121 / q6 0.022 vs q8 (128 tokens).
+- B2.1: byte-priced expert cache — slot carries `menger_bits` +
+  `menger_bytes` (resident prefix), `expert_fetch_bits` upgrades a
+  lower resident slot reading only the missing planes (header +
+  delta bytes exactly), serves a higher resident as-is with 0 IO,
+  zooms to q0 exactly in RAM, full-loads from q0. Existing callers
+  keep the fixed `COLI_MENGER_BITS` level via the `expert_fetch`
+  wrapper; container behaviour bit-identical. Synthetic proof:
+  `c/tests/test_menger_q30_cache.c`. Awaiting the Testaren gate.
+- Smallfixes: NOSTREAM final text now goes to stderr with its label
+  (was split stdout/stderr, empty in stderr logs); the nonexpert
+  identity hash overlaps package verification on one thread of the
+  same available-parallelism budget (same SHA, no cache).
+
 ## Next
 
-- Step B1: BF16 nonexpert + config-driven Qwen3-MoE forward on Q30P
-  experts at fixed level (expert_gs=128 fits matmul_q_gs; meta file from
-  config+manifest, no weight conversion back to a Colibri container).
-- Step B2: byte-priced expert cache, per-slot level, q0 skip without
-  renorm. Note: unpacked int8 slots cost full RAM at any level — level
+- Step B2.2/B2.3: q0 skip without renorm, byte+count cache caps.
+  Note: unpacked int8 slots cost full RAM at any level — level
   saves IO first; packed plane residency (RAM saving) is B2b if
   measurement demands it.
 - Step B3: governor hook in moe_ex after router (both routing paths),

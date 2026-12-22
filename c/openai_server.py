@@ -1494,6 +1494,26 @@ def chat_flavor():
     return CHAT_FLAVOR or ARCH
 
 
+# The qwen36 branch below substring-matches chat_template.jinja /
+# tokenizer_config.json from the model directory. In a Menger Q30P
+# directory those files are identity-bound and capped at 4 MiB by
+# the engine (menger_q30_identity.h MENGER_ID_TOKCFG_MAX /
+# MENGER_ID_CHATTPL_MAX, hashed into the cache identity); reading
+# them unbounded here would let a crafted template amplify into
+# gateway RSS before the engine ever refuses it. Over-cap files are
+# skipped (flavour stays the family's own; the engine then refuses
+# the directory at open).
+_CHAT_TEMPLATE_READ_CAP = 4 << 20
+
+
+def _read_text_capped(path, cap=_CHAT_TEMPLATE_READ_CAP):
+    with open(path, "rb") as fh:
+        raw = fh.read(cap + 1)
+    if len(raw) > cap:
+        return None
+    return raw.decode("utf-8")
+
+
 def detect_chat_flavor(family_id, model_dir):
     """The template a checkpoint ships, when it differs from its family's (see CHAT_FLAVOR)."""
     if family_id == "inkling" and model_dir:   # Inkling-2: the model opens its own turn
@@ -1551,8 +1571,10 @@ def detect_chat_flavor(family_id, model_dir):
         return None
     for name in ("chat_template.jinja", "tokenizer_config.json"):
         try:
-            text = (Path(model_dir) / name).read_text(encoding="utf-8")
+            text = _read_text_capped(Path(model_dir) / name)
         except (OSError, UnicodeDecodeError):
+            continue
+        if text is None:
             continue
         # the line that makes a template Qwen3.8's: reasoning is on by default, at xhigh
         if "reasoning_effort|default('xhigh')" in text:
@@ -6465,7 +6487,25 @@ def validate_tools(body):
                                    f"tools.{idx}.function.parameters.required.{position}", "invalid_value")
 
 
-def generation_options(body, limit):
+def max_tokens_explicit(body):
+    """True when the client itself named a completion budget
+    (`max_completion_tokens`, else `max_tokens` -- generation_options'
+    precedence). An omitted budget is the operator's default, and
+    only that default may be retry-clamped to the room a Menger
+    pilot context leaves (Engine.generate); an explicit budget the
+    context cannot hold is CONTEXT_EXCEEDED, never silently cut."""
+    return (body.get("max_completion_tokens") is not None
+            or body.get("max_tokens") is not None)
+
+
+def generation_options(body, limit, context_limit=None):
+    # context_limit: the Menger pilot's hard context when the caller
+    # serves one, else None. An explicit budget past it cannot fit
+    # beside any prompt, so it refuses here as context_length_exceeded
+    # instead of being clamped to `limit` and retry-clamped again at
+    # the engine; an omitted budget still takes `limit` (the default
+    # the retry exists for), and every non-Menger caller keeps the
+    # #260 clamp below.
     n = body.get("n", 1)
     if isinstance(n, bool) or not isinstance(n, int):
         raise APIError(400, "`n` must be an integer.", "n", "invalid_value")
@@ -6582,6 +6622,17 @@ def generation_options(body, limit):
     top_p = 0.9 if top_p is None else top_p
     if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum < 1:
         raise APIError(400, f"`{maximum_param}` must be a positive integer.", maximum_param)
+    if (context_limit and max_tokens_explicit(body)
+            and maximum > context_limit):
+        error = APIError(
+            400,
+            f"This model's maximum context length is {context_limit} "
+            f"tokens, however you requested {maximum} completion "
+            f"tokens. Please request at most {context_limit} tokens "
+            f"in total, prompt included.",
+            maximum_param, "context_length_exceeded")
+        error.context = (0, context_limit)
+        raise error
     if maximum > limit:
         maximum = limit   # clamp to the server's --max-tokens cap instead of 400 (#260): OpenAI
                           # clients (opencode/ai-sdk) default to large max_tokens; rejecting breaks them.
@@ -7348,6 +7399,27 @@ def cap_for_arch(arch, cap, env=None, model=None):
     return family_by_id(arch).limits.implicit_cap
 
 
+# The Menger Q30P pilot's context ceiling (menger_budget.h
+# MENGER_CTX_MAX): the engine refuses Q36_MAXT above it at open and
+# refuses prompt+max_tokens past it per request, logprobs included.
+MENGER_CTX_MAX = 1024
+
+
+def _is_menger_dir(model, env=None):
+    """A Menger Q30P directory, as the engine detects it
+    (menger_q30_detect): manifest.json + nonexpert.safetensors,
+    unless COLI_MENGER=0 forces the container interpretation."""
+    env = os.environ if env is None else env
+    if env.get("COLI_MENGER") == "0":
+        return False
+    try:
+        root = Path(model)
+        return ((root / "manifest.json").is_file()
+                and (root / "nonexpert.safetensors").is_file())
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def chat_context_env(env, family, model, kv_slots=1):
     """The family's context variable, set from the memory there is when nobody set it
     (resource_plan.chat_context: a chat outgrew the families' 4096-8192 in a few long
@@ -7355,6 +7427,26 @@ def chat_context_env(env, family, model, kv_slots=1):
     limits = family.limits
     if family.modality != "text" or not limits.context_env:
         return None
+    if _is_menger_dir(model, env):
+        # The pilot context is at most 1024: never hand the engine
+        # a Q36_MAXT it refuses at open (chat_context would widen
+        # it to whatever RAM allows), and never report a larger
+        # context to clients. An operator value at or below the
+        # ceiling stands; above it is clamped, loudly. A malformed
+        # value is left for the engine to refuse by name.
+        raw = env.get(limits.context_env)
+        try:
+            value = int(raw) if raw not in (None, "") else MENGER_CTX_MAX
+        except (TypeError, ValueError):
+            return MENGER_CTX_MAX
+        if value > MENGER_CTX_MAX:
+            print(f"[gateway] Menger pilot context: {limits.context_env}="
+                  f"{value} clamped to {MENGER_CTX_MAX}", file=sys.stderr)
+            value = MENGER_CTX_MAX
+        if value >= 1:
+            env[limits.context_env] = str(value)
+            return value
+        return MENGER_CTX_MAX
     try:
         from resource_plan import chat_context
         context, why = chat_context(model, env, kv_slots)
@@ -7793,6 +7885,7 @@ class Engine:
         self.supports_seed = family.capabilities.seed
         child_env = dict(env or os.environ, SNAP=str(model), SERVE="1", SERVE_BATCH="1",
                          NGEN=str(max_tokens), KV_SLOTS=str(kv_slots))
+        self.menger = _is_menger_dir(model, child_env)
         # All three are off unless set (0 = off). When one fires the engine is killed and
         # every request on it fails, and no default is safe for every machine this runs
         # on: an engine streaming from a slow disk can read a prompt silently for many
@@ -8404,7 +8497,46 @@ class Engine:
             else:
                 raise value
 
-    def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
+    def generate(self, prompt, max_tokens, temperature, top_p, on_text, *args,
+                 max_tokens_explicit=False, **kwargs):
+        """One turn, with the Menger pilot's default made to work.
+
+        The pilot refuses prompt+max_tokens past its 1024 ceiling
+        instead of clamping (logprobs included), and the gateway's
+        default max_tokens is the whole context -- so a default
+        request would refuse on any non-empty prompt. The refusal
+        frame names prompt_tokens and capacity before ACCEPT (no
+        text produced, nothing committed), so retry exactly once
+        at the room that remains, the clamp every other engine
+        applies itself. Only the default/omitted budget earns that
+        retry: a budget the client named explicitly
+        (max_tokens_explicit, threaded from the HTTP body through
+        generation_options' caller) is never retry-clamped -- the
+        CONTEXT_EXCEEDED stands, so the client learns its request
+        did not fit instead of getting a silently shorter answer.
+        A prompt that fills the context has no room and the
+        CONTEXT_EXCEEDED stands for compaction either way."""
+        try:
+            return self._generate_once(prompt, max_tokens, temperature,
+                                       top_p, on_text, *args, **kwargs)
+        except APIError as error:
+            context = getattr(error, "context", None)
+            if (max_tokens_explicit
+                    or not getattr(self, "menger", False)
+                    or error.code != "context_length_exceeded"
+                    or not context):
+                raise
+            used, limit = context
+            room = limit - used
+            if room < 1 or room >= max_tokens:
+                raise
+            print(f"[gateway] Menger pilot: max_tokens {max_tokens} "
+                  f"clamped to the {room} tokens left of {limit} "
+                  f"after a {used}-token prompt", file=sys.stderr)
+            return self._generate_once(prompt, room, temperature,
+                                       top_p, on_text, *args, **kwargs)
+
+    def _generate_once(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None, audio=None,
                  on_tool=None, image=None, logprobs=0, pin=False, on_echo=None,
                  gbytes_before_ext=False, seed=None):
@@ -8970,11 +9102,21 @@ class APIServer(ThreadingHTTPServer):
 
         if kwargs.get("on_tool") is not None:
             kwargs["on_tool"] = measured(kwargs["on_tool"])
+        # The client's explicit-budget flag is Engine.generate's
+        # retry gate (Menger: explicit is never retry-clamped). It
+        # is not part of the embedder engine contract, so it is
+        # popped here and forwarded only to a real Engine (and to
+        # its keep_engine replacement below).
+        explicit = kwargs.pop("max_tokens_explicit", False)
         engine = self.engine
         try:
             try:
-                stats = engine.generate(prompt, max_tokens, temperature, top_p,
-                                        measured(on_text), *args, **kwargs)
+                stats = engine.generate(
+                    prompt, max_tokens, temperature, top_p,
+                    measured(on_text), *args,
+                    **({"max_tokens_explicit": explicit}
+                       if isinstance(engine, Engine) else {}),
+                    **kwargs)
             except RuntimeError as error:
                 # The engine went before this request produced anything (it exits for a fresh device after
                 # losing one, a crash between two requests): keep_engine starts it again, and the request
@@ -8985,8 +9127,12 @@ class APIServer(ThreadingHTTPServer):
                 if fresh is None:
                     raise
                 print(f"[gateway] the request runs on the engine started again ({error})", file=sys.stderr)
-                stats = fresh.generate(prompt, max_tokens, temperature, top_p,
-                                       measured(on_text), *args, **kwargs)
+                stats = fresh.generate(
+                    prompt, max_tokens, temperature, top_p,
+                    measured(on_text), *args,
+                    **({"max_tokens_explicit": explicit}
+                       if isinstance(fresh, Engine) else {}),
+                    **kwargs)
         finally:
             self.scheduler.observe_timing("engine_call_seconds", time.monotonic() - started)
         self.note_prompt_size(prompt, stats, kwargs.get("image") is not None)
@@ -10317,11 +10463,25 @@ class APIHandler(BaseHTTPRequestHandler):
             error.status, "api_error" if error.status >= 500 else "invalid_request_error")
         return {"type": "error", "error": {"type": kind, "message": error.message}}
 
+    def _menger_context_limit(self):
+        """The pilot context this server's engine holds, or None
+        when it is not a Menger engine (generation_options then
+        keeps the legacy clamp). The engine's own resolved context
+        wins; the server's copy covers an embedder that set only
+        that, and the ceiling itself is the last resort."""
+        engine = self.server.engine
+        if not getattr(engine, "menger", False):
+            return None
+        return (getattr(engine, "context_limit", None)
+                or getattr(self.server, "context_limit", None)
+                or MENGER_CTX_MAX)
+
     def _generation_request_options(self, body, chat):
         """The request's generation options, validated, with no work admitted and no engine
         call (#2477: context compaction summarizes before generation() runs)."""
         maximum, temperature, top_p, grammar, _requested_stop_sequences = generation_options(
-            body, self.server.max_tokens)
+            body, self.server.max_tokens,
+            context_limit=self._menger_context_limit())
         family = family_by_id(ARCH)
         if grammar is not None and not family.capabilities.grammar_payload:
             # sibling engines speak the 6-field SUBMIT header only; sending the
@@ -10356,7 +10516,8 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "`stream_options.include_usage` must be a boolean.", "stream_options.include_usage")
         include_usage = bool(include_usage)
         return (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
-                stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage)
+                stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage,
+                max_tokens_explicit(body))
 
     def generation(self, body, prompt, request_id, chat, tools=None, tool_choice=None,
                    enable_thinking=False, audio=None, image=None,
@@ -10372,7 +10533,8 @@ class APIHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"\n===== PROMPT [{request_id}] =====\n{prompt}\n===== OUTPUT [{request_id}] =====\n")
             sys.stderr.flush()
         (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
-         stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
+         stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage,
+         explicit_maximum) = (
             self._generation_request_options(body, chat))
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
@@ -10442,6 +10604,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                    max_tokens_explicit=explicit_maximum,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     **({"on_accept": fits} if fit else {}),
                     **({"audio": audio} if audio else {}),
@@ -10683,6 +10846,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                    max_tokens_explicit=explicit_maximum,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
@@ -10725,6 +10889,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
+                    max_tokens_explicit=explicit_maximum,
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
                     **_engine_extension_args(engine_k, seed))
@@ -11145,8 +11310,12 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def anthropic_generation(self, body, prompt, request_id, tools, enable_thinking,
                              add_generation_prompt=True, image=None, client_stops=()):
+        # Anthropic's max_tokens is required, hence always explicit:
+        # past the pilot context it refuses in generation_options,
+        # and beside the prompt it is never retry-clamped.
         maximum, temperature, top_p, grammar, _stop_sequences = generation_options(
-            body, self.server.max_tokens)
+            body, self.server.max_tokens,
+            context_limit=self._menger_context_limit())
         # Same policy as /v1/chat/completions: `body` is the translated OpenAI-shaped
         # request with no `stop`, so this resolves to the family's implicit role
         # boundaries. The client's `stop_sequences` are added to them, not swapped in:
@@ -11231,6 +11400,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                    max_tokens_explicit=True,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     **({"image": image} if image is not None else {}))
                 if channels:
@@ -11369,6 +11539,7 @@ class APIHandler(BaseHTTPRequestHandler):
             stats = self.server.generate(
                 prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                 lambda: not connected[0], grammar=grammar, stopped=generation_stopped,
+                max_tokens_explicit=True,
                 **({"on_tool": sideband.feed} if sideband.enabled else {}),
                 **({"image": image} if image is not None else {}))
             if channels:
